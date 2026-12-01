@@ -17,11 +17,17 @@ If `recall` is missing or the index is stale, run `recall index` (incremental,
 recall find "import cycle proto" --limit 5   # ranked hits; --json to parse
 recall show cursor:94dc8775-…                # full transcript of a hit
 recall last --repo .                          # most recent session in THIS repo
-recall memory "deploy policy"                 # = find --tag source:memory
+recall memory "deploy policy"                 # memory files and Sova's notes
+recall memory system:sova                     # exact subject prints all its notes
 recall skill github                           # exact skill name prints the skill
 ```
 
 Each hit gives a `session_id` and a `msg` index at the matched message.
+
+Memory: where Sova runs, `recall memory` also searches Sova's notes, one
+document per subject (`person:<id>`, `project:<slug>`, `system:<slug>`). Each
+note shows its src, how and id; a newer note `replaces` an id. Run
+`recall index` first to see a note written in this session.
 
 ## Big sessions: search inside them, don't page them
 

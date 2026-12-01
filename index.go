@@ -1128,8 +1128,8 @@ func (ix *Index) searchMatch(ftsQuery string, opts SearchOpts) ([]Hit, error) {
 		args = append(args, opts.SessionID)
 	}
 	if opts.Source != "" {
-		where = append(where, "s.source = ?")
-		args = append(args, opts.Source)
+		where = append(where, sourceClause("s.source"))
+		args = append(args, opts.Source, opts.Source)
 	}
 	if opts.Project != "" {
 		where = append(where, "(s.project = ? OR s.project LIKE ? || '/%')")
@@ -1335,8 +1335,8 @@ func (ix *Index) recent(opts SearchOpts) ([]Hit, error) {
 		args = append(args, opts.SessionID)
 	}
 	if opts.Source != "" {
-		where = append(where, "source = ?")
-		args = append(args, opts.Source)
+		where = append(where, sourceClause("source"))
+		args = append(args, opts.Source, opts.Source)
 	}
 	if opts.Project != "" {
 		where = append(where, "(project = ? OR project LIKE ? || '/%')")
@@ -1376,6 +1376,13 @@ func (ix *Index) recent(opts SearchOpts) ([]Hit, error) {
 		hits = append(hits, h)
 	}
 	return hits, rows.Err()
+}
+
+// sourceClause selects a source and its family, the sources named
+// <anything>-<source>: source:memory also selects sova-memory, so
+// `recall memory` covers every memory source. It takes the source twice.
+func sourceClause(col string) string {
+	return "(" + col + " = ? OR " + col + " LIKE '%-' || ?)"
 }
 
 type SearchOpts struct {
@@ -1477,8 +1484,8 @@ func (ix *Index) Stats(opts SearchOpts) ([]StatRow, error) {
 	where := []string{"1=1"}
 	var args []any
 	if opts.Source != "" {
-		where = append(where, "source = ?")
-		args = append(args, opts.Source)
+		where = append(where, sourceClause("source"))
+		args = append(args, opts.Source, opts.Source)
 	}
 	if opts.Project != "" {
 		where = append(where, "(project = ? OR project LIKE ? || '/%')")
@@ -1526,8 +1533,8 @@ func (ix *Index) ModelStats(opts SearchOpts) ([]ModelRow, error) {
 	where := []string{"1=1"}
 	var args []any
 	if opts.Source != "" {
-		where = append(where, "source = ?")
-		args = append(args, opts.Source)
+		where = append(where, sourceClause("source"))
+		args = append(args, opts.Source, opts.Source)
 	}
 	if opts.Project != "" {
 		where = append(where, "(project = ? OR project LIKE ? || '/%')")

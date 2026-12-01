@@ -39,7 +39,7 @@ type luaAdapter struct {
 // resume a session, plus which transform functions it exposes.
 type luaManifest struct {
 	id     string
-	kind   string // "line" | "file" | "kv"
+	kind   string // "line" | "file" | "kv" | "http"
 	roots  []string
 	glob   string // line/file kinds: matched against each file's base name
 	resume string // OpenURL template, {id} substituted
@@ -60,11 +60,18 @@ type luaManifest struct {
 	// the next pass re-emits only sessions whose header or related rows have
 	// advanced past that value. Empty (default) = full rescan every pass.
 	watermark string
+
+	// http-kind field: a local URL whose body the plugin's docs(body, st)
+	// turns into documents. {since} is replaced by the checkpoint.
+	url string
 }
 
 func (a *luaAdapter) ID() string { return a.man.id }
 
 func (a *luaAdapter) Available() bool {
+	if a.man.kind == "http" {
+		return a.httpAvailable()
+	}
 	if a.man.kind == "kv" {
 		_, err := os.Stat(a.expandKVSource())
 		return err == nil
@@ -162,6 +169,9 @@ func (a *luaAdapter) ScanStream(ctx context.Context, prev string, emit EmitFunc)
 	}()
 	if a.man.kind == "kv" {
 		return a.kvScanStream(ctx, prev, emit)
+	}
+	if a.man.kind == "http" {
+		return a.httpScanStream(ctx, prev, emit)
 	}
 	L, mod, err := a.newPlugin(ctx)
 	if err != nil {
@@ -276,6 +286,9 @@ func (a *luaAdapter) Fetch(ctx context.Context, sourceID string) (msgs []Message
 	if a.man.kind == "kv" {
 		return a.kvFetch(ctx, sourceID)
 	}
+	if a.man.kind == "http" {
+		return a.httpFetch(ctx, sourceID)
+	}
 	L, mod, err := a.newPlugin(ctx)
 	if err != nil {
 		return nil, err
@@ -353,6 +366,13 @@ func (a *luaAdapter) callFile(L *lua.LState, mod *lua.LTable, path string, data 
 	if !ok {
 		return Session{}, nil, nil
 	}
+	sess, msgs := a.sessionFromTable(st, mv, truncate)
+	return sess, msgs, nil
+}
+
+// sessionFromTable reads the session table a transform returned, and its
+// messages, into the normalized records every kind produces.
+func (a *luaAdapter) sessionFromTable(st *lua.LTable, mv lua.LValue, truncate bool) (Session, []Message) {
 	sess := Session{
 		Source:    a.man.id,
 		SourceID:  lvStr(st.RawGetString("id")),
@@ -363,7 +383,7 @@ func (a *luaAdapter) callFile(L *lua.LState, mod *lua.LTable, path string, data 
 	}
 	readUsage(st, &sess)
 	msgs := a.tableToMessages(mv, sess.SourceID, truncate, &sess.Chars)
-	return deriveSessionMeta(sess, msgs), msgs, nil
+	return deriveSessionMeta(sess, msgs), msgs
 }
 
 // readUsage pulls the optional usage fields a plugin may set on its session
@@ -854,6 +874,7 @@ func readLuaManifest(path string) (luaManifest, error) {
 		prefix:    lvStr(mod.RawGetString("prefix")),
 		related:   lvStr(mod.RawGetString("related")),
 		watermark: lvStr(mod.RawGetString("watermark")),
+		url:       lvStr(mod.RawGetString("url")),
 	}
 	if rt, ok := mod.RawGetString("roots").(*lua.LTable); ok {
 		for i := 1; i <= rt.Len(); i++ {
@@ -883,8 +904,12 @@ func readLuaManifest(path string) (luaManifest, error) {
 		if man.watermark != "" && !validSQLIdent(man.watermark) {
 			return man, fmt.Errorf("plugin %s: kv watermark must be a safe column identifier", man.id)
 		}
+	case "http":
+		if err := checkLocalURL(man.url); err != nil {
+			return man, fmt.Errorf("plugin %s: %w", man.id, err)
+		}
 	default:
-		return man, fmt.Errorf("plugin %s: kind must be \"line\", \"file\", or \"kv\"", man.id)
+		return man, fmt.Errorf("plugin %s: kind must be \"line\", \"file\", \"kv\" or \"http\"", man.id)
 	}
 	return man, nil
 }
@@ -921,6 +946,9 @@ func runPluginList() error {
 		paths := la.expandRoots()
 		if la.man.kind == "kv" {
 			paths = []string{la.expandKVSource()}
+		}
+		if la.man.kind == "http" {
+			paths = []string{la.man.url}
 		}
 		fmt.Printf("installed  %s %-12s %-5s %s\n", mark, la.man.id, la.man.kind, strings.Join(paths, ", "))
 	}
@@ -1039,6 +1067,22 @@ func (a *luaAdapter) testSample(sample string) ([]Session, []Message, error) {
 		return nil, nil, fmt.Errorf("plugin %s: kv kind has no sample file (run `recall plugin test %s` without an argument)", a.man.id, a.path)
 	}
 	switch a.man.kind {
+	case "http": // the sample is a saved response body
+		data, err := os.ReadFile(sample)
+		if err != nil {
+			return nil, nil, err
+		}
+		docs, _, err := a.callDocs(L, mod, data, "0", false)
+		if err != nil {
+			return nil, nil, err
+		}
+		var sessions []Session
+		var msgs []Message
+		for _, d := range docs {
+			sessions = append(sessions, d.sess)
+			msgs = append(msgs, d.msgs...)
+		}
+		return sessions, msgs, nil
 	case "line":
 		var mtimeMs int64
 		if fi, e := os.Stat(sample); e == nil {

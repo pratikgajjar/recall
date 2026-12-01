@@ -77,6 +77,10 @@ return {
 
   -- kind="kv": called once per session row from a SQLite KV table (see below).
   session = function(id, header_value, related_rows, st) ... return session, messages end,
+
+  -- kind="http": called with the body of GET url (see below). Returns a list
+  -- of session tables, each with its messages under `messages`.
+  docs = function(body, st) ... return { session, ... } end,
 }
 ```
 
@@ -186,6 +190,37 @@ next pass re-emits only sessions whose header or related rows advanced past it.
 doesn't model). Because a plugin **overrides** a built-in of the same id, dropping
 `cursor.lua` into your plugins dir trades that away — fine for experimenting, not
 yet a replacement for `cursor.go`.
+
+## Local services: the `http` kind
+
+A service on this machine (Sova's memory, say) is the source of truth; the
+index is a cache of it. The host does the request and the plugin only
+transforms the body, so the wire still never enters Lua:
+
+```lua
+return {
+  id = "sova-memory", kind = "http",
+  url = "http://127.0.0.1:7717/memory?since={since}", -- loopback only
+  docs = function(body, st) ... st.since = <next cursor>; return docs end,
+}
+```
+
+- A pass asks for `{since}` = the stored checkpoint. An empty body means
+  nothing changed, and the pass ends after one small request.
+- Otherwise the host gets `since=0` (the whole set) and calls
+  `docs(body, st)` with `st.since` = the old cursor. The plugin returns only
+  the documents that changed, each whole (it replaces the indexed copy), and
+  sets `st.since` to the new cursor, which becomes the checkpoint.
+- `show` gets `since=0` again and takes the document with that id, so it is
+  always current.
+- `Available()` is a TCP connect: where the service doesn't run, the plugin
+  is skipped. A URL that is not localhost or a loopback address is refused at
+  load.
+
+`plugins/sova-memory.lua` makes one document per subject: title = the
+subject, messages = its notes in time order. A source named `<x>-memory` is in
+the `memory` family (`source:memory` selects it), so `recall memory` searches
+Sova's notes and the memory files together.
 
 ## What's next
 

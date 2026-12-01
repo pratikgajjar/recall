@@ -261,7 +261,9 @@ Each source that makes the contract gets these functions from recall:
 - BM25 search with `recall find`, with the same ranking as the chat sources
 - Incremental scans: recall reads only new lines or changed files
 - `show`, `related`, `tags`, `--repo`, `--json` and `stats`
-- A `source:<id>` facet, for example `--tag source:docs`
+- A `source:<id>` facet, for example `--tag source:docs`. It also selects
+  the sources named `<name>-<id>`, so `recall memory` searches `memory` and
+  `sova-memory`.
 
 ### Write a plugin
 
@@ -301,6 +303,10 @@ recall does not go into `.git`, `node_modules` or `vendor` directories.
 | `line` | A JSONL file | `line(line, st)` for each line. `st` keeps state for the file. | Byte offset. recall reads only new lines. |
 | `file` | A whole file | `file(doc)` one time for each changed file | File size and time |
 | `kv` | A SQLite key/value table | `session(id, header, related_rows, st)` one time for each session | An integer `watermark` column. Without one, a full scan. |
+| `http` | The body of a GET to a `url` on this machine | `docs(body, st)` returns a list of sessions, each with its `messages` | `st.since`. recall puts it in the URL's `{since}`. If that answer is empty, nothing changed. Otherwise recall gets `since=0` and the plugin returns the documents that changed. |
+
+An `http` plugin's URL must be `localhost` or a loopback address. When
+nothing listens there, recall skips the plugin.
 
 A plugin can also set `model`, `tokens_in`, `tokens_out`, `cache_read`,
 `cache_write` and `cost_usd`. Then `recall stats` shows real usage for the
@@ -322,7 +328,8 @@ A plugin does not parse JSON or time itself. Go does this work:
 
 recall runs each plugin in a Lua VM without the `os`, `io`, `package` and
 network functions. A plugin cannot read files, run commands or connect to a
-network. If a plugin runs for more than 60 s on one file, recall stops it,
+network. For an `http` plugin, recall makes the request and gives the
+plugin the body. If a plugin runs for more than 60 s on one file, recall stops it,
 skips that file and continues. If a plugin fails to load, recall skips the plugin and
 indexes the other sources.
 
@@ -334,7 +341,7 @@ recall plugin install obsidian     # copy a bundled plugin to ~/.recall/plugins
 recall plugin test my.lua sample   # show the records that a plugin makes from a file
 ```
 
-Bundled plugins: `obsidian`, `memory`, `skill`, and Lua versions of `pi`,
+Bundled plugins: `obsidian`, `memory`, `sova-memory`, `skill`, and Lua versions of `pi`,
 `claude`, `codex`, `cursor` and `cursor-agent`. A plugin with the same `id` as
 a built-in adapter replaces it. Use this to change a source without a new
 build. Tests check that the Lua versions of `pi`, `claude`, `codex` and

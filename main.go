@@ -63,6 +63,7 @@ FLAGS
   --limit N                        default 30
   --tag SELECTOR                   filter, repeatable (AND). A user tag, or a
                                    reserved facet: source:cursor|claude|codex|pi
+                                   (source:memory also selects sova-memory)
   --json                           machine-readable output (snake_case)
 
 EXAMPLES
@@ -1521,8 +1522,8 @@ func runSourceAlias(source string, args []string) error {
 	if q != "" && !strings.Contains(" "+q, " -") {
 		if ix, err := openIndexRead(defaultIndexPath()); err == nil {
 			var id string
-			_ = ix.db.QueryRow(`SELECT id FROM sessions WHERE source = ? AND title = ?
-				ORDER BY started_at DESC LIMIT 1`, source, q).Scan(&id)
+			_ = ix.db.QueryRow(`SELECT id FROM sessions WHERE `+sourceClause("source")+` AND title = ?
+				ORDER BY started_at DESC LIMIT 1`, source, source, q).Scan(&id)
 			// A document can hit twice (title and body), so look at three.
 			hits, _ := ix.Search(q, SearchOpts{Source: source, Limit: 3})
 			docs := map[string]bool{}

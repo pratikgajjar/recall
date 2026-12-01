@@ -695,7 +695,7 @@ func TestAllShippedPluginsValid(t *testing.T) {
 	}
 
 	// transform fn required per kind.
-	wantFn := map[string]string{"line": "line", "file": "file", "kv": "session"}
+	wantFn := map[string]string{"line": "line", "file": "file", "kv": "session", "http": "docs"}
 	seenID := map[string]string{}
 
 	for _, p := range paths {
@@ -716,16 +716,21 @@ func TestAllShippedPluginsValid(t *testing.T) {
 			if err != nil {
 				t.Fatalf("load: %v", err)
 			}
+			ad := &luaAdapter{path: p, man: man}
 			fn := wantFn[man.kind]
 			if _, ok := mod.RawGetString(fn).(*lua.LFunction); !ok {
 				t.Errorf("kind %q requires a %s() function", man.kind, fn)
 			}
 
-			// A shipped plugin must be resumable into its source tool.
+			// A shipped plugin must be resumable into its source tool. A local
+			// service (http kind) may have no tool to open.
+			if man.kind == "http" && man.resume == "" {
+				_ = ad.Available()
+				return
+			}
 			if man.resume == "" || !strings.Contains(man.resume, "{id}") {
 				t.Errorf("resume = %q, want a non-empty template containing {id}", man.resume)
 			}
-			ad := &luaAdapter{path: p, man: man}
 			if got := ad.OpenURL("ABC123"); !strings.Contains(got, "ABC123") {
 				t.Errorf("OpenURL did not substitute id: %q", got)
 			}
