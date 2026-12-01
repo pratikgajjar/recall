@@ -83,7 +83,8 @@ recall tag <session-id|.> <tag>... add tags (. = the current pi session)
 recall tag -d <session-id> <tag>...  remove tags
 recall tag [-l]                    list tags and their counts
 recall stats                       sessions, messages, tokens and cost
-recall index [--full] [--prune]    update the index
+recall index [--full] [--prune] [--wait] [--compact]
+                                   update the index
 recall memory|skill [terms]        search memory or skill files; an exact title shows the file
 recall plugin list|install|test    manage Lua plugins
 recall skill install [DIR]         install or update the agent skill
@@ -218,13 +219,17 @@ a different file.
   file. When nothing changed, a run takes about 50 ms. The pi extension runs
   it after each agent turn.
 - **Concurrent runs.** A lock file lets only one `recall index` write at a
-  time. A second run waits, then indexes only the remaining changes.
+  time. A second run exits at once: the first one indexes every source, and
+  the next run picks up what it missed. `recall index --wait` waits for it
+  instead.
 - **Maintenance.** FTS5 keeps deleted rows until it merges the index. recall
   counts the deleted rows. When they are more than 10% of the live rows,
   recall merges the index and returns the free space to the disk. It also
   does this after `--full`. If another program, such as an older recall,
-  wrote to the index, recall finds its deletes too. You do not have to run
-  `VACUUM`.
+  wrote to the index, recall finds its deletes too. The work goes in short
+  steps, at most 20 seconds per run, and the next run continues it.
+  `recall index --compact` finishes it in one go; when a quarter or more of
+  the file is free, that is one `VACUUM` of the live data.
 - **Removed sessions.** `recall index --full --prune` removes sessions that
   are no longer in their source.
 

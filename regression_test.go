@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -278,17 +279,17 @@ func TestClipsNeverSplitARune(t *testing.T) {
 }
 
 // Overlapping `recall index` runs (one per pi session, after every turn) each
-// appended the same new messages. The writer lock must make the second wait for
-// the first, and a cancelled wait must give up.
+// appended the same new messages. The writer lock must make a --wait run wait
+// for the first, and a cancelled wait must give up.
 func TestIndexWriterLockSerialises(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "index.sqlite")
-	release, err := lockIndexWriter(context.Background(), path)
+	release, err := lockIndexWriter(context.Background(), path, true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := make(chan error, 1)
 	go func() {
-		r, err := lockIndexWriter(context.Background(), path)
+		r, err := lockIndexWriter(context.Background(), path, true)
 		if err == nil {
 			r()
 		}
@@ -309,16 +310,45 @@ func TestIndexWriterLockSerialises(t *testing.T) {
 		t.Fatal("second writer never got the lock after release")
 	}
 
-	release, err = lockIndexWriter(context.Background(), path)
+	release, err = lockIndexWriter(context.Background(), path, true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer release()
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
-	if _, err := lockIndexWriter(ctx, path); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := lockIndexWriter(ctx, path, true); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("cancelled wait: err=%v, want deadline exceeded", err)
 	}
+}
+
+// A background run must never queue behind the holder. 1,319 queued runs, most
+// of them orphaned by short pi processes, pinned an 8-core box: one run held
+// the lock for 15 hours. It returns errIndexBusy at once, naming the holder.
+func TestIndexWriterLockBackgroundDoesNotWait(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "index.sqlite")
+	release, err := lockIndexWriter(context.Background(), path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Now()
+	_, err = lockIndexWriter(context.Background(), path, false)
+	var busy errIndexBusy
+	if !errors.As(err, &busy) {
+		t.Fatalf("err = %v, want errIndexBusy", err)
+	}
+	if time.Since(t0) > 50*time.Millisecond {
+		t.Fatalf("background run waited %s", time.Since(t0))
+	}
+	if busy.holder != os.Getpid() {
+		t.Errorf("holder = %d, want %d", busy.holder, os.Getpid())
+	}
+	release()
+	r, err := lockIndexWriter(context.Background(), path, false)
+	if err != nil {
+		t.Fatalf("after release: %v", err)
+	}
+	r()
 }
 
 // A session always matches all of its own top terms, so Search's any-term

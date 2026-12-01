@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func pragmaInt(t *testing.T, ix *Index, q string) int64 {
@@ -15,6 +16,16 @@ func pragmaInt(t *testing.T, ix *Index, q string) int64 {
 		t.Fatalf("%s: %v", q, err)
 	}
 	return n
+}
+
+// compactAll runs Compact the way `recall index --compact` does: no time
+// limit, VACUUM allowed.
+func compactAll(ix *Index) error {
+	res, err := ix.Compact(context.Background(), CompactOpts{Vacuum: true})
+	if err == nil && !res.Done {
+		return fmt.Errorf("compact not done: %s", res.Note)
+	}
+	return err
 }
 
 func staleRows(t *testing.T, ix *Index) int64 {
@@ -94,7 +105,7 @@ func TestLegacyIndexCompactsOnce(t *testing.T) {
 	if need, _ := ix.NeedsCompaction(); !need {
 		t.Fatal("legacy index must compact once")
 	}
-	if err := ix.Compact(); err != nil {
+	if err := compactAll(ix); err != nil {
 		t.Fatal(err)
 	}
 	if need, why := ix.NeedsCompaction(); need {
@@ -115,13 +126,13 @@ func TestCompactRemovesStaleData(t *testing.T) {
 	}
 	ix.BulkMode(false, false)
 	before := pragmaInt(t, ix, `SELECT SUM(LENGTH(block)) FROM messages_fts_data`)
-	if err := ix.Compact(); err != nil {
+	if err := compactAll(ix); err != nil {
 		t.Fatal(err)
 	}
 	after := pragmaInt(t, ix, `SELECT SUM(LENGTH(block)) FROM messages_fts_data`)
 	clean := newTestIndex(t)
 	seedMany(t, clean, 40, "r3")
-	if err := clean.Compact(); err != nil {
+	if err := compactAll(clean); err != nil {
 		t.Fatal(err)
 	}
 	want := pragmaInt(t, clean, `SELECT SUM(LENGTH(block)) FROM messages_fts_data`)
@@ -174,7 +185,7 @@ func TestCompactConvertsLegacyAutoVacuum(t *testing.T) {
 	}
 	seedMany(t, ix, 40, "a")
 	seedMany(t, ix, 40, "b")
-	if err := ix.Compact(); err != nil {
+	if err := compactAll(ix); err != nil {
 		t.Fatal(err)
 	}
 	if mode := pragmaInt(t, ix, `PRAGMA auto_vacuum`); mode != 2 {
@@ -201,7 +212,7 @@ func ingestUncounted(t *testing.T, ix *Index, n int, tag string) {
 func TestForeignDeletesAreFound(t *testing.T) {
 	ix := newTestIndex(t)
 	seedMany(t, ix, 20, "a")
-	if err := ix.Compact(); err != nil {
+	if err := compactAll(ix); err != nil {
 		t.Fatal(err)
 	}
 	if err := ix.RecordSeen(); err != nil {
@@ -230,7 +241,7 @@ func TestForeignDeletesAreFound(t *testing.T) {
 	}
 
 	// After Compact, the old gaps are the new base: no debt remains.
-	if err := ix.Compact(); err != nil {
+	if err := compactAll(ix); err != nil {
 		t.Fatal(err)
 	}
 	ix.db.Exec(`DELETE FROM meta WHERE k = ?`, metaSeenMaxRowid) // force the full check
@@ -255,5 +266,126 @@ func TestReconcileDoesNotDoubleCount(t *testing.T) {
 	}
 	if got := staleRows(t, ix); got != live {
 		t.Fatalf("stale = %d, want %d", got, live)
+	}
+}
+
+// ftsSegments counts the segments of one FTS5 table that hold any term.
+func ftsSegments(t *testing.T, ix *Index, table string) int {
+	t.Helper()
+	var segs int
+	if err := ix.db.QueryRow(`SELECT COUNT(DISTINCT segid) FROM ` + table + `_idx`).Scan(&segs); err != nil {
+		t.Fatal(err)
+	}
+	return segs
+}
+
+// A background compaction stops at its deadline between two steps, keeps the
+// debt, and the next run finishes the same merge.
+func TestCompactResumesAfterDeadline(t *testing.T) {
+	ix := newTestIndex(t)
+	ix.BulkMode(true, true) // no automerge: every batch stays its own segment
+	for i := 0; i < 6; i++ {
+		seedMany(t, ix, 40, fmt.Sprintf("r%d", i))
+	}
+	ix.BulkMode(false, false)
+	if segs := ftsSegments(t, ix, "messages_fts"); segs < 2 {
+		t.Fatalf("setup: %d segments", segs)
+	}
+	stale := staleRows(t, ix)
+
+	res, err := ix.Compact(context.Background(), CompactOpts{Deadline: time.Now().Add(-time.Second)})
+	if err != nil || res.Done {
+		t.Fatalf("past deadline: res=%+v err=%v, want not done", res, err)
+	}
+	if got := staleRows(t, ix); got != stale {
+		t.Fatalf("unfinished merge cleared the counter: %d -> %d", stale, got)
+	}
+	if need, _ := ix.NeedsCompaction(); !need {
+		t.Fatal("unfinished merge must be continued by the next run")
+	}
+
+	res, err = ix.Compact(context.Background(), CompactOpts{Deadline: time.Now().Add(time.Minute)})
+	if err != nil || !res.Done {
+		t.Fatalf("res=%+v err=%v", res, err)
+	}
+	if segs := ftsSegments(t, ix, "messages_fts"); segs != 1 {
+		t.Errorf("%d segments after a finished merge, want 1", segs)
+	}
+	if got := staleRows(t, ix); got != 0 {
+		t.Errorf("stale = %d after a finished merge", got)
+	}
+	if hits, _ := ix.Search("r57w10", SearchOpts{}); len(hits) != 1 {
+		t.Fatalf("search after merge = %+v", hits)
+	}
+	if hits, _ := ix.Search("r07w10", SearchOpts{}); len(hits) != 0 {
+		t.Fatalf("deleted text still found: %+v", hits)
+	}
+}
+
+// A cancelled context (SIGTERM from the pi extension) stops the compaction
+// with nothing half-done: the debt stays for the next run.
+func TestCompactHonorsContext(t *testing.T) {
+	ix := newTestIndex(t)
+	seedMany(t, ix, 10, "a")
+	seedMany(t, ix, 10, "b")
+	stale := staleRows(t, ix)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := ix.Compact(ctx, CompactOpts{}); err == nil {
+		t.Fatal("cancelled compaction returned no error")
+	}
+	if got := staleRows(t, ix); got != stale {
+		t.Fatalf("stale %d -> %d after a cancelled compaction", stale, got)
+	}
+}
+
+// A free list past vacuumFreePages makes incremental_vacuum quadratic. A run
+// that may VACUUM rebuilds instead; a background run steps until its deadline
+// and says how to finish.
+func TestReclaimLargeFreeList(t *testing.T) {
+	ix := newTestIndex(t)
+	// Fill and then drop a table to leave a known free list.
+	if _, err := ix.db.Exec(`CREATE TABLE filler(b BLOB)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ix.db.Exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 3000)
+		INSERT INTO filler SELECT randomblob(3900) FROM n`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ix.db.Exec(`DROP TABLE filler`); err != nil {
+		t.Fatal(err)
+	}
+	pages, free, err := ix.pageCounts()
+	if err != nil || !reclaimDue(pages, free) {
+		t.Fatalf("setup: %d of %d free (%v)", free, pages, err)
+	}
+	if need, why := ix.NeedsCompaction(); !need {
+		t.Fatal("a mostly free file must be compacted")
+	} else if !strings.Contains(why, "free") {
+		t.Fatalf("why = %q", why)
+	}
+
+	res, err := ix.reclaim(context.Background(), CompactOpts{Deadline: time.Now().Add(-time.Second)})
+	if err != nil || res.Done || !strings.Contains(res.Note, "next run") {
+		t.Fatalf("past deadline: res=%+v err=%v", res, err)
+	}
+	res, err = ix.reclaim(context.Background(), CompactOpts{Deadline: time.Now().Add(time.Minute)})
+	if err != nil || !res.Done {
+		t.Fatalf("stepped reclaim: res=%+v err=%v", res, err)
+	}
+	if _, free, _ := ix.pageCounts(); free != 0 {
+		t.Fatalf("%d pages still free", free)
+	}
+}
+
+func TestReclaimStepIsBounded(t *testing.T) {
+	for _, free := range []int64{0, 1000, vacuumFreePages, 5_542_805} {
+		n := reclaimStep(free)
+		if n < 16 || n > 4096 {
+			t.Errorf("reclaimStep(%d) = %d", free, n)
+		}
+		if reads := n * (free/1016 + 1); n > 16 && reads > reclaimStepReads {
+			t.Errorf("reclaimStep(%d) = %d pages, %d reads", free, n, reads)
+		}
 	}
 }

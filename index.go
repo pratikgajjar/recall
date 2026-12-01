@@ -958,15 +958,26 @@ func (ix *Index) RecordSeen() error {
 const compactStaleDivisor = 10
 
 // NeedsCompaction reports whether the FTS index holds enough stale data to
-// merge it now, and why.
+// merge it now, or enough free pages to give back to the disk, and why.
 //
 // The stale data comes from deletes. A full rebuild deletes every row and
 // inserts it again, so it doubles the index until a merge runs. That merge was
 // one 'optimize' at the end of the run, with its error ignored. A run that was
 // interrupted, or that lost the write lock to a concurrent run, skipped it and
 // nothing ran it later: a real index was 3.2 GB of FTS data where 0.36 GB was
-// live. The counter keeps the debt until a Compact pays it.
+// live. The counter keeps the debt until a Compact finishes the merge, so a
+// merge that one run started, the next one continues.
 func (ix *Index) NeedsCompaction() (bool, string) {
+	if need, why := ix.needsMerge(); need {
+		return true, why
+	}
+	if pages, free, err := ix.pageCounts(); err == nil && reclaimDue(pages, free) {
+		return true, fmt.Sprintf("%s of %s free", humanPages(free), humanPages(pages))
+	}
+	return false, ""
+}
+
+func (ix *Index) needsMerge() (bool, string) {
 	v := ix.GetMeta(metaStaleRows)
 	if v == "" {
 		return true, "first run since upgrade"
@@ -985,71 +996,221 @@ func (ix *Index) NeedsCompaction() (bool, string) {
 	return false, ""
 }
 
+// Compaction runs in steps, each its own short write transaction, so a run
+// that stops between two steps loses nothing and the next run goes on.
+const (
+	// ftsMergePages is the work of one FTS5 'merge' step, in leaf pages
+	// written: about 4 MB, well under a second.
+	ftsMergePages = 1000
+	// reclaimStepReads bounds the page reads of one incremental_vacuum step.
+	// See reclaimStep.
+	reclaimStepReads = 100_000
+	// vacuumFreePages is where a full VACUUM becomes cheaper than
+	// incremental_vacuum: 256 MiB of 4 KiB pages. See reclaim.
+	vacuumFreePages = 1 << 16
+)
+
+// CompactOpts bounds a Compact.
+type CompactOpts struct {
+	// Deadline stops the work between two steps; zero means no limit. The
+	// next Compact continues from there.
+	Deadline time.Time
+	// Vacuum allows a full VACUUM: one transaction that copies every live page.
+	// It is linear in the live data but holds the write lock throughout, so
+	// only a run someone waits for may use it.
+	Vacuum bool
+}
+
+// CompactResult says what a Compact did and what it left.
+type CompactResult struct {
+	Done bool   // nothing left to do
+	Note string // what is left, and how to finish it, when Done is false
+}
+
 // Compact merges each FTS index into one segment, which drops deleted rows and
 // their delete markers, and then returns the freed pages to the disk.
-// It holds the write lock for its duration; searches continue under WAL.
-func (ix *Index) Compact() error {
+//
+// Every step is its own transaction: searches continue under WAL, and the
+// work stops at opts.Deadline or when ctx ends. An unfinished merge leaves the
+// stale-row counter as it was, so the next run's NeedsCompaction continues it.
+//
+// This used to be one 'optimize' and one incremental_vacuum with no bound. On
+// a 22.5 GiB index with 21 GiB free, the incremental_vacuum alone held the
+// writer lock for more than 15 hours, freeing about 8 pages a second; see
+// reclaim.
+func (ix *Index) Compact(ctx context.Context, opts CompactOpts) (CompactResult, error) {
+	merged := true
 	for _, t := range []string{"messages_fts", "sessions_fts"} {
-		if _, err := ix.db.Exec(`INSERT INTO ` + t + `(` + t + `) VALUES('optimize')`); err != nil {
-			return fmt.Errorf("optimize %s: %w", t, err)
+		done, err := ix.mergeFTS(ctx, t, opts.Deadline)
+		if err != nil {
+			return CompactResult{}, fmt.Errorf("merge %s: %w", t, err)
+		}
+		if !done {
+			merged = false
+			break
 		}
 	}
-	if err := ix.SetMeta(metaStaleRows, "0"); err != nil {
-		return err
+	if !merged {
+		return CompactResult{Note: "merge stopped at the time limit; the next run continues it"}, nil
 	}
-	// Optimize removes deleted rows but does not renumber the live ones.
+	if err := ix.SetMeta(metaStaleRows, "0"); err != nil {
+		return CompactResult{}, err
+	}
+	// A merge removes deleted rows but does not renumber the live ones.
 	// Record the delete count now, so a later debt counts only new deletes.
 	churn, err := ix.ftsChurn()
 	if err != nil {
-		return err
+		return CompactResult{}, err
 	}
 	if err := ix.SetMeta(metaChurnBase, strconv.FormatInt(churn, 10)); err != nil {
-		return err
+		return CompactResult{}, err
 	}
-	if err := ix.reclaim(); err != nil {
-		return fmt.Errorf("reclaim free pages: %w", err)
+	res, err := ix.reclaim(ctx, opts)
+	if err != nil {
+		return CompactResult{}, fmt.Errorf("reclaim free pages: %w", err)
 	}
-	_, err = ix.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
-	return err
+	if res.Done {
+		_, err = ix.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	}
+	return res, err
 }
 
-// reclaim gives free pages back to the file system. SQLite reuses free pages
-// for later writes, so a small free list is left in place.
-func (ix *Index) reclaim() error {
-	var pages, free, mode int64
-	for _, p := range []struct {
-		q   string
-		dst *int64
-	}{
-		{`PRAGMA page_count`, &pages},
-		{`PRAGMA freelist_count`, &free},
-		{`PRAGMA auto_vacuum`, &mode},
-	} {
-		if err := ix.db.QueryRow(p.q).Scan(p.dst); err != nil {
-			return err
+// mergeFTS merges every segment of one FTS5 table into one, a step at a time.
+// 'merge' with a negative page count works like 'optimize' but in steps that
+// each commit: segments at all levels are merged, and a merge that a step
+// leaves unfinished the next step continues. A step that changes fewer than
+// two rows found nothing to merge (FTS5 documents this test).
+func (ix *Index) mergeFTS(ctx context.Context, table string, deadline time.Time) (bool, error) {
+	q := `INSERT INTO ` + table + `(` + table + `, rank) VALUES('merge', ?)`
+	for {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if !deadline.IsZero() && time.Now().After(deadline) {
+			return false, nil
+		}
+		before, err := ix.totalChanges()
+		if err != nil {
+			return false, err
+		}
+		if _, err := ix.db.ExecContext(ctx, q, -ftsMergePages); err != nil {
+			return false, err
+		}
+		after, err := ix.totalChanges()
+		if err != nil {
+			return false, err
+		}
+		if after-before < 2 {
+			return true, nil
 		}
 	}
-	if free*4 < pages {
-		return nil
+}
+
+func (ix *Index) totalChanges() (int64, error) {
+	var n int64
+	err := ix.db.QueryRow(`SELECT total_changes()`).Scan(&n)
+	return n, err
+}
+
+func (ix *Index) pageCounts() (pages, free int64, err error) {
+	if err = ix.db.QueryRow(`PRAGMA page_count`).Scan(&pages); err != nil {
+		return
 	}
-	if mode == 2 { // INCREMENTAL
-		_, err := ix.db.Exec(`PRAGMA incremental_vacuum`)
-		return err
+	err = ix.db.QueryRow(`PRAGMA freelist_count`).Scan(&free)
+	return
+}
+
+// reclaimDue reports whether enough of the file is free to give it back.
+// SQLite reuses free pages for later writes, so a small free list stays.
+func reclaimDue(pages, free int64) bool { return free > 0 && free*4 >= pages }
+
+// reclaimStep sizes one incremental_vacuum step. Each page it moves off the
+// end of the file is looked up in the free list, and that lookup walks the
+// free-list trunk pages, one per 1,016 free pages, in order. A step therefore
+// costs about pages × free/1016 page reads: quadratic in the free list. With
+// 5.5 million free pages that is 5,400 reads per page, and the step must be
+// small to end on time.
+func reclaimStep(free int64) int64 {
+	trunks := free/1016 + 1
+	n := reclaimStepReads / trunks
+	return max(16, min(n, 4096))
+}
+
+// reclaim gives free pages back to the file system.
+//
+// incremental_vacuum costs grow with the square of the free list (see
+// reclaimStep), while VACUUM copies the live pages once. Past vacuumFreePages
+// a run that may VACUUM does that. A background run instead goes on in small
+// steps until its deadline and says how to finish in one go.
+func (ix *Index) reclaim(ctx context.Context, opts CompactOpts) (CompactResult, error) {
+	var mode int64
+	if err := ix.db.QueryRow(`PRAGMA auto_vacuum`).Scan(&mode); err != nil {
+		return CompactResult{}, err
 	}
-	// An index created before auto_vacuum was set. The mode only changes
-	// through a VACUUM, so convert it once; later compactions are incremental.
-	// VACUUM builds a complete copy, so put it in a file, not in memory.
+	pages, free, err := ix.pageCounts()
+	if err != nil {
+		return CompactResult{}, err
+	}
+	if !reclaimDue(pages, free) {
+		return CompactResult{Done: true}, nil
+	}
+	// An index created before auto_vacuum was set changes mode only through a
+	// VACUUM; later compactions are incremental.
+	if mode != 2 || free > vacuumFreePages {
+		if opts.Vacuum {
+			return CompactResult{Done: true}, ix.vacuum(ctx)
+		}
+		if mode != 2 {
+			return CompactResult{Note: fmt.Sprintf("%s of %s is free; run `recall index --compact` to give it back (one VACUUM of the live data)",
+				humanPages(free), humanPages(pages))}, nil
+		}
+	}
+	for free > 0 {
+		if err := ctx.Err(); err != nil {
+			return CompactResult{}, err
+		}
+		if !opts.Deadline.IsZero() && time.Now().After(opts.Deadline) {
+			return CompactResult{Note: fmt.Sprintf("%s of %s still free; the next run goes on, or `recall index --compact` finishes it in one VACUUM",
+				humanPages(free), humanPages(pages))}, nil
+		}
+		if _, err := ix.db.ExecContext(ctx, fmt.Sprintf(`PRAGMA incremental_vacuum(%d)`, reclaimStep(free))); err != nil {
+			return CompactResult{}, err
+		}
+		if pages, free, err = ix.pageCounts(); err != nil {
+			return CompactResult{}, err
+		}
+	}
+	return CompactResult{Done: true}, nil
+}
+
+// vacuum rebuilds the file from its live pages in auto_vacuum=INCREMENTAL
+// mode. VACUUM builds a complete copy, so put it in a file, not in memory.
+func (ix *Index) vacuum(ctx context.Context) error {
 	for _, q := range []string{
 		`PRAGMA auto_vacuum=INCREMENTAL`,
 		`PRAGMA temp_store=FILE`,
 		`VACUUM`,
 		`PRAGMA temp_store=MEMORY`,
 	} {
-		if _, err := ix.db.Exec(q); err != nil {
+		if _, err := ix.db.ExecContext(ctx, q); err != nil {
+			_, _ = ix.db.Exec(`PRAGMA temp_store=MEMORY`)
 			return fmt.Errorf("%s: %w", q, err)
 		}
 	}
 	return nil
+}
+
+// humanPages renders a page count as bytes, for 4 KiB pages.
+func humanPages(n int64) string {
+	b := float64(n) * 4096
+	switch {
+	case b >= 1<<30:
+		return fmt.Sprintf("%.1f GiB", b/(1<<30))
+	case b >= 1<<20:
+		return fmt.Sprintf("%.0f MiB", b/(1<<20))
+	default:
+		return fmt.Sprintf("%.0f KiB", b/(1<<10))
+	}
 }
 
 func (ix *Index) SetMeta(k, v string) error {

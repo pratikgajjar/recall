@@ -27,7 +27,7 @@ Each hit gives a `session_id` and a `msg` index at the matched message.
 Memory: where Sova runs, `recall memory` also searches Sova's notes, one
 document per subject (`person:<id>`, `project:<slug>`, `system:<slug>`). Each
 note shows its src, how and id; a newer note `replaces` an id. Run
-`recall index` first to see a note written in this session.
+`recall index --wait` first to see a note written in this session.
 
 ## Big sessions: search inside them, don't page them
 

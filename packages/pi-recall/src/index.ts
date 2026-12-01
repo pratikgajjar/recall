@@ -56,6 +56,12 @@ export default function recallExtension(pi: ExtensionAPI) {
   let recallAvailable = false;
   let refreshTimer: ReturnType<typeof setTimeout> | undefined;
   let refreshing = false;
+  // Aborts the running background index when the session ends. Without it a
+  // short pi process (one agent run) exits and leaves its `recall index` child
+  // behind as an orphan; with one such child per run, a box collected 1,319 of
+  // them. The child treats SIGTERM like Ctrl+C: it stops after the batch it
+  // is in, with its checkpoints saved.
+  let refreshAbort: AbortController | undefined;
 
   function autoIndexEnabled(): boolean {
     const flag = pi.getFlag("recall-auto-index") as boolean | undefined;
@@ -73,12 +79,16 @@ export default function recallExtension(pi: ExtensionAPI) {
       return;
     }
     refreshing = true;
+    refreshAbort = new AbortController();
     try {
-      await runRecall(["index"]);
+      // No --wait: if another `recall index` holds the index, this one exits
+      // at once. The holder indexes every source; the next turn catches up.
+      await runRecall(["index"], refreshAbort.signal);
     } catch {
       // best-effort; a failed background refresh just leaves the index as-is
     } finally {
       refreshing = false;
+      refreshAbort = undefined;
     }
   }
 
@@ -179,6 +189,8 @@ export default function recallExtension(pi: ExtensionAPI) {
       clearTimeout(refreshTimer);
       refreshTimer = undefined;
     }
+    refreshAbort?.abort();
+    refreshAbort = undefined;
   });
 
   // Skills, not tools. recall is a CLI: the agent runs it the way a person
@@ -204,10 +216,11 @@ export default function recallExtension(pi: ExtensionAPI) {
   });
 
   pi.registerCommand("recall-index", {
-    description: "Rebuild the recall index from all sources (recall index)",
+    description: "Update the recall index from all sources (recall index --wait; --full rebuilds it)",
     handler: async (args, ctx) => {
       ctx.ui.notify("recall: indexing…", "info");
-      const indexArgs = (args || "").trim() === "--full" ? ["index", "--full"] : ["index"];
+      // Someone is waiting for this one, so it may wait for a run in progress.
+      const indexArgs = (args || "").trim() === "--full" ? ["index", "--full"] : ["index", "--wait"];
       const res = await runRecall(indexArgs);
       ctx.ui.notify(
         res.ok ? res.stdout.trim() || "recall index complete" : `recall index failed: ${res.stderr}`,

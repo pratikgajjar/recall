@@ -14,6 +14,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 )
@@ -51,7 +52,9 @@ USAGE
   recall tag -l [session-id]       list all tags, or one session's tags
   recall open <session-id>         reopen in the source tool (cursor://, claude --resume, …)
   recall stats [flags]             session/message counts by source/project
-  recall index [--full]            (re)build the local index from all sources
+  recall index [--full] [--wait] [--compact]
+                                   (re)build the local index from all sources;
+                                   exits at once if another index run holds it
   recall doctor                    health check
   recall memory|skill [terms]      find in that source; an exact title prints the document
   recall skill install             refresh installed agent skill copies + source detection
@@ -553,12 +556,21 @@ func listTags(pos []string, asJSON bool) error {
 	return nil
 }
 
+// compactBudget bounds the compaction one background `recall index` does. It
+// holds the writer lock meanwhile; the next run continues where it stopped.
+const compactBudget = 20 * time.Second
+
 func runIndex(args []string) error {
 	fs := flag.NewFlagSet("index", flag.ExitOnError)
 	full := fs.Bool("full", false, "ignore checkpoints and reindex everything")
 	prune := fs.Bool("prune", false, "with --full: drop indexed sessions whose source is gone\n\t(deleted from the tool that wrote them)")
+	wait := fs.Bool("wait", false, "if another `recall index` is running, wait for it instead of exiting")
+	compact := fs.Bool("compact", false, "finish any index maintenance now, however long it takes (implies --wait)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *full || *compact {
+		*wait = true
 	}
 	if *prune && !*full {
 		// Without --full the scan skips unchanged files, so "not seen" would mean
@@ -566,14 +578,16 @@ func runIndex(args []string) error {
 		return errors.New("--prune requires --full")
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	// SIGTERM is how the pi extension stops a run when its session ends; treat
+	// it like Ctrl+C, so the run stops after the batch or step it is in.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	// First Ctrl+C cancels ctx (graceful). A second one force-exits, in case a
-	// syscall is briefly uninterruptible.
+	// The first signal cancels ctx (graceful). A second one force-exits, in
+	// case a syscall is briefly uninterruptible.
 	go func() {
 		<-ctx.Done()
 		sig := make(chan os.Signal, 1)
-		signal.Notify(sig, os.Interrupt)
+		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 		<-sig
 		fmt.Fprintln(os.Stderr, "\nforce quit")
 		os.Exit(130)
@@ -585,10 +599,16 @@ func runIndex(args []string) error {
 	}
 	// Checkpoints are read below, outside any write transaction, so two
 	// overlapping runs would both append the same messages. Serialise them.
-	unlock, err := lockIndexWriter(ctx, idxPath)
+	// A run nobody waits for leaves the work to the run that holds the lock.
+	unlock, err := lockIndexWriter(ctx, idxPath, *wait)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil // interrupted while waiting; nothing was touched
+		}
+		var busy errIndexBusy
+		if errors.As(err, &busy) {
+			fmt.Printf("%s; it indexes every source, so this run exits (--wait to wait for it)\n", busy)
+			return nil
 		}
 		return err
 	}
@@ -696,7 +716,8 @@ func runIndex(args []string) error {
 
 	ix.BulkMode(false, *full)
 	// A full run deletes and re-inserts every row, so it always compacts.
-	// Otherwise compact only when the stale-row debt is large enough.
+	// Otherwise compact only when the stale-row debt or the free space is
+	// large enough.
 	need, why := ix.NeedsCompaction()
 	if *full {
 		need, why = true, "full rebuild"
@@ -705,12 +726,25 @@ func runIndex(args []string) error {
 		fmt.Printf("  compacting index (%s)…", why)
 		os.Stdout.Sync()
 		t0 := time.Now()
-		if err := ix.Compact(); err != nil {
+		// A run someone waits for finishes the work. Any other run does at
+		// most compactBudget of it, so it never holds the lock for long, and
+		// the next run continues.
+		opts := CompactOpts{Vacuum: *full || *compact}
+		if !opts.Vacuum {
+			opts.Deadline = t0.Add(compactBudget)
+		}
+		res, err := ix.Compact(ctx, opts)
+		switch {
+		case err != nil:
 			// The counter is unchanged, so the next run tries again.
-			fmt.Printf("\r\033[K  compact failed: %v\n", err)
-		} else {
+			fmt.Printf("\r\033[K  compact stopped: %v\n", err)
+		case !res.Done:
+			fmt.Printf("\r\033[K  compacted for %s: %s\n", time.Since(t0).Round(time.Millisecond), res.Note)
+		default:
 			fmt.Printf("\r\033[K  compacted index in %s\n", time.Since(t0).Round(time.Millisecond))
 		}
+	} else if *compact {
+		fmt.Println("  index needs no compaction")
 	}
 	if err := ix.RecordSeen(); err != nil {
 		fmt.Fprintf(os.Stderr, "  record index state: %v\n", err)
