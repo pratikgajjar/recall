@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -13,12 +14,74 @@ import (
 
 type PiAdapter struct {
 	Root string
+	// More holds other directories of pi transcripts. pi-subagent keeps each
+	// child agent's at subagents/<handle>/session.jsonl, a name without the
+	// session id, so Fetch and OpenURL find those by their header.
+	More []string
 	// batchSessions caps sessions per ingest batch (0 = default). Test-only.
 	batchSessions int
 }
 
-func (a *PiAdapter) ID() string      { return "pi" }
-func (a *PiAdapter) Available() bool { _, err := os.Stat(a.Root); return err == nil }
+func (a *PiAdapter) ID() string { return "pi" }
+func (a *PiAdapter) Available() bool {
+	for _, r := range a.roots() {
+		if _, err := os.Stat(r); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *PiAdapter) roots() []string { return append([]string{a.Root}, a.More...) }
+
+// walk visits every .jsonl file under the roots; fn returning filepath.SkipAll
+// ends the whole walk.
+func (a *PiAdapter) walk(fn func(path string, d fs.DirEntry) error) error {
+	for _, root := range a.roots() {
+		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".jsonl") {
+				return nil
+			}
+			return fn(path, d)
+		})
+		if err == filepath.SkipAll {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// find returns the transcript of one session: <ts>_<id>.jsonl, or a
+// subagent's session.jsonl whose header names the id.
+func (a *PiAdapter) find(sourceID string) string {
+	suffix := "_" + sourceID + ".jsonl"
+	var found string
+	_ = a.walk(func(path string, d fs.DirEntry) error {
+		if strings.HasSuffix(d.Name(), suffix) || (d.Name() == "session.jsonl" && piHeaderID(path) == sourceID) {
+			found = path
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return found
+}
+
+func piHeaderID(path string) string {
+	fh, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer fh.Close()
+	line, _ := bufio.NewReader(fh).ReadBytes('\n')
+	var ev PiEvent
+	if JSONUnmarshal(line, &ev) != nil || ev.Type != "session" {
+		return ""
+	}
+	return ev.ID
+}
 
 func (a *PiAdapter) Scan(ctx context.Context, prev string) ([]Session, []Message, string, error) {
 	return collectScan(ctx, a, prev)
@@ -29,15 +92,9 @@ func (a *PiAdapter) ScanStream(ctx context.Context, prev string, emit EmitFunc) 
 	nextMap := map[string]fileState{}
 	be := newBatchEmitter(emit, func() string { return encodeFileCkpt(nextMap) }, a.batchSessions)
 
-	err := filepath.WalkDir(a.Root, func(path string, d fs.DirEntry, err error) error {
+	err := a.walk(func(path string, d fs.DirEntry) error {
 		if cErr := ctx.Err(); cErr != nil {
 			return cErr
-		}
-		if err != nil || d.IsDir() {
-			return nil
-		}
-		if !strings.HasSuffix(d.Name(), ".jsonl") {
-			return nil
 		}
 		st, sErr := d.Info()
 		if sErr != nil {
@@ -80,18 +137,7 @@ func (a *PiAdapter) ScanStream(ctx context.Context, prev string, emit EmitFunc) 
 }
 
 func (a *PiAdapter) Fetch(ctx context.Context, sourceID string) ([]Message, error) {
-	suffix := "_" + sourceID + ".jsonl"
-	var found string
-	_ = filepath.WalkDir(a.Root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return nil
-		}
-		if strings.HasSuffix(d.Name(), suffix) {
-			found = path
-			return filepath.SkipAll
-		}
-		return nil
-	})
+	found := a.find(sourceID)
 	if found == "" {
 		return nil, fmt.Errorf("pi session %s not found", sourceID)
 	}
@@ -99,21 +145,7 @@ func (a *PiAdapter) Fetch(ctx context.Context, sourceID string) ([]Message, erro
 	return res.msgs, err
 }
 
-func (a *PiAdapter) OpenURL(sourceID string) string {
-	suffix := "_" + sourceID + ".jsonl"
-	var found string
-	_ = filepath.WalkDir(a.Root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return nil
-		}
-		if strings.HasSuffix(d.Name(), suffix) {
-			found = path
-			return filepath.SkipAll
-		}
-		return nil
-	})
-	return found
-}
+func (a *PiAdapter) OpenURL(sourceID string) string { return a.find(sourceID) }
 
 type piParse struct {
 	sessID, project    string
@@ -168,6 +200,14 @@ func (a *PiAdapter) parse(ctx context.Context, path string, startOffset int64, s
 			if ev.ModelID != "" {
 				res.usage.Model = ev.ModelID
 			}
+		case "custom_message":
+			// What an extension delivers into the conversation: Slack
+			// replies, agent messages, wakeups. Shown ones read as user turns.
+			if ev.Display != nil && !*ev.Display {
+				return nil
+			}
+			ev.Message = PiMessage{Role: "user:" + ev.CustomType, Content: ev.Content}
+			fallthrough
 		case "message":
 			if u := ev.Message.Usage; u != nil {
 				if ev.Message.Model != "" {
@@ -218,6 +258,11 @@ type PiEvent struct {
 	Timestamp string    `json:"timestamp"`
 	ModelID   string    `json:"modelId"` // on type=model_change
 	Message   PiMessage `json:"message"`
+	// On type=custom_message: who delivered it, whether pi shows it, and
+	// its text in place of a message.
+	CustomType string        `json:"customType"`
+	Display    *bool         `json:"display"`
+	Content    PiMessageBody `json:"content"`
 }
 
 type PiMessage struct {
@@ -332,7 +377,7 @@ func (m PiMessage) Text() string {
 			b.WriteString("[tool:")
 			b.WriteString(p.Name)
 			b.WriteByte(']')
-			if a := argSummary(p.Arguments); a != "" {
+			if a := toolCallText(p.Name, p.Arguments); a != "" {
 				b.WriteByte(' ')
 				b.WriteString(a)
 			}

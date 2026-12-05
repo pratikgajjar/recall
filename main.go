@@ -198,7 +198,8 @@ func defaultAdapters() []Adapter {
 		&CursorAdapter{UserDir: filepath.Join(home, "Library", "Application Support", "Cursor", "User")},
 		&ClaudeAdapter{Root: filepath.Join(home, ".claude", "projects")},
 		&CodexAdapter{Root: filepath.Join(home, ".codex", "sessions")},
-		&PiAdapter{Root: filepath.Join(home, ".pi", "agent", "sessions")},
+		&PiAdapter{Root: filepath.Join(home, ".pi", "agent", "sessions"),
+			More: []string{filepath.Join(home, ".pi", "agent", "subagents")}},
 		&CursorAgentAdapter{Root: filepath.Join(home, ".cursor", "projects")},
 	}
 	// User-supplied Lua plugins extend the set without recompiling: each defines
@@ -254,8 +255,8 @@ func (cf *commonFlags) register(fs *flag.FlagSet) {
 	fs.StringVar(&cf.repo, "repo", "", "restrict to a project folder")
 	fs.StringVar(&cf.in, "in", "", "restrict to one session id (search inside a transcript);\n\t\".\" = the current pi session (PI_SESSION_ID)")
 	fs.StringVar(&cf.since, "since", "", "alias for --after (lower time bound)")
-	fs.StringVar(&cf.after, "after", "", "only sessions started after this: 7d, an epoch-ms, or YYYY-MM-DD")
-	fs.StringVar(&cf.before, "before", "", "only sessions started before this (for paging back through history)")
+	fs.StringVar(&cf.after, "after", "", "only messages said after this: 7d, an epoch-ms, or YYYY-MM-DD")
+	fs.StringVar(&cf.before, "before", "", "only messages said before this (for paging back through history)")
 	fs.IntVar(&cf.limit, "limit", 30, "max results")
 	fs.BoolVar(&cf.json, "json", false, "machine-readable output")
 	fs.Var(&cf.tags, "tag", "filter selector, repeatable (AND): a user tag, or a\n\treserved facet like source:cursor")
@@ -957,7 +958,7 @@ func printOutsideFilter(w io.Writer, ix *Index, query string, opts SearchOpts, c
 	}
 	newest := hits[0]
 	for _, h := range hits {
-		if h.StartedAt > newest.StartedAt {
+		if h.when() > newest.when() {
 			newest = h
 		}
 	}
@@ -967,7 +968,7 @@ func printOutsideFilter(w io.Writer, ix *Index, query string, opts SearchOpts, c
 	}
 	fmt.Fprintf(w, "// %s hits are outside the %s. The newest is from %s in %s."+
 		" To search them: %s\n",
-		count, strings.Join(removed, " and "), newest.StartedTime().Format("2006-01-02"),
+		count, strings.Join(removed, " and "), time.UnixMilli(newest.when()).Format("2006-01-02"),
 		shortProject(newest.Project), pagerBase("find", query, wideCF))
 }
 
@@ -981,15 +982,17 @@ func printPager(w io.Writer, verb, query string, cf commonFlags, hits []Hit) {
 		return
 	}
 	var tmin, tmax int64
+	// Search bounds apply to message time, so page on it too.
 	for _, h := range hits {
-		if h.StartedAt == 0 {
+		at := h.when()
+		if at == 0 {
 			continue
 		}
-		if tmin == 0 || h.StartedAt < tmin {
-			tmin = h.StartedAt
+		if tmin == 0 || at < tmin {
+			tmin = at
 		}
-		if h.StartedAt > tmax {
-			tmax = h.StartedAt
+		if at > tmax {
+			tmax = at
 		}
 	}
 	base := pagerBase(verb, query, cf)
@@ -1052,7 +1055,7 @@ func printHits(w io.Writer, hits []Hit) {
 		return
 	}
 	for _, h := range hits {
-		when := h.StartedTime().Format("2006-01-02 15:04")
+		when := time.UnixMilli(h.when()).Format("2006-01-02 15:04") // when it was said
 		proj := shortProject(h.Project)
 		title := h.Title
 		if title == "" {
@@ -1539,7 +1542,7 @@ func runSessions(args []string) error {
 		return JSONNewEncoder(os.Stdout).Encode(hits)
 	}
 	for _, h := range hits {
-		when := h.StartedTime().Format("2006-01-02 15:04")
+		when := time.UnixMilli(h.when()).Format("2006-01-02 15:04") // when it was said
 		fmt.Printf("%s  %-6s  %-30s  %s\n",
 			when, h.Source, truncate(shortProject(h.Project), 30), truncate(h.Title, 60))
 		fmt.Printf("  id=%s\n", h.SessionID)

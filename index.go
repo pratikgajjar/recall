@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
@@ -108,7 +109,7 @@ func openIndexRead(path string) (*Index, error) {
 // schemaVersion bumps when the on-disk schema changes in a way bootstrap can't
 // reach via CREATE IF NOT EXISTS. Each bump triggers a one-shot migration in
 // migrateSchema() (drop legacy FTS, drop dead columns, clear checkpoints).
-const schemaVersion = "6"
+const schemaVersion = "7"
 
 // tailWeightSQL is tailWeight rendered for the bm25() call.
 var tailWeightSQL = strconv.FormatFloat(tailWeight, 'f', -1, 64)
@@ -184,12 +185,19 @@ func bootstrap(db *sql.DB) error {
 		// the opening of a message, which is where the topic is usually stated.
 		// Indexing it at equal weight was measured three ways and cost 7-12% of
 		// MRR every time.
+		//
+		// `day` holds one token, the UTC day the message was said ("d20261205"),
+		// so a time window becomes part of the MATCH (see withDays) and FTS5
+		// narrows by it natively instead of reading every match to compare `at`.
+		// It is the last column, so snippet() prefers text and tail on a tie.
 		`CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 			session_pk UNINDEXED,
 			idx        UNINDEXED,
 			role       UNINDEXED,
+			at         UNINDEXED,
 			text,
 			tail,
+			day,
 			tokenize = 'porter unicode61 remove_diacritics 1'
 		)`,
 		`CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(
@@ -232,6 +240,10 @@ func bootstrap(db *sql.DB) error {
 //     recorded; the delete falls back to the old scan for those and records a
 //     range on the way through, so the index heals itself as sessions are
 //     touched. No migration step and no forced rescan.
+//   - →v7: messages_fts gains `at`, the message's own time, so --since and
+//     --before filter on when something was said rather than when its
+//     session began, and `day`, its UTC day as a token, so the window is
+//     part of the MATCH. The shape check below drops and rebuilds the table.
 //
 // errNewerSchema marks the one situation where rebuilding is the wrong answer.
 var errNewerSchema = errors.New("index was written by a newer recall")
@@ -334,7 +346,7 @@ func migrateSchema(db *sql.DB) error {
 	if err != nil {
 		return err
 	}
-	for _, col := range []string{"text", "tail"} {
+	for _, col := range []string{"text", "tail", "at", "day"} {
 		if !exists {
 			break
 		}
@@ -554,7 +566,7 @@ func (ix *Index) IngestBatch(ctx context.Context, source string, sessions []Sess
 	}
 	defer insRange.Close()
 
-	insFTS, err := tx.Prepare(`INSERT INTO messages_fts(session_pk, idx, role, text, tail) VALUES(?,?,?,?,?)`)
+	insFTS, err := tx.Prepare(`INSERT INTO messages_fts(session_pk, idx, role, at, text, tail, day) VALUES(?,?,?,?,?,?,?)`)
 	if err != nil {
 		return err
 	}
@@ -641,7 +653,7 @@ func (ix *Index) IngestBatch(ctx context.Context, source string, sessions []Sess
 				var res sql.Result
 				var err error
 				for _, r := range rowsFor {
-					res, err = insFTS.Exec(pk, m.Idx, m.Role, r[0], r[1])
+					res, err = insFTS.Exec(pk, m.Idx, m.Role, m.TS, r[0], r[1], dayToken(m.TS))
 					if err != nil {
 						return fmt.Errorf("append msg %s/%d: %w", pk, m.Idx, err)
 					}
@@ -711,8 +723,13 @@ func (ix *Index) IngestBatch(ctx context.Context, source string, sessions []Sess
 			for _, t := range tails {
 				rowsFor = append(rowsFor, [2]string{"", t})
 			}
+			// A source without message times (a note, a doc) is dated by its session.
+			at := m.TS
+			if at == 0 {
+				at = s.StartedAt
+			}
 			for _, r := range rowsFor {
-				res, err := insFTS.Exec(pk, m.Idx, m.Role, r[0], r[1])
+				res, err := insFTS.Exec(pk, m.Idx, m.Role, at, r[0], r[1], dayToken(at))
 				if err != nil {
 					return fmt.Errorf("insert msg %s/%d: %w", pk, m.Idx, err)
 				}
@@ -1255,9 +1272,21 @@ type Hit struct {
 	Role      string  `json:"role"`
 	Snippet   string  `json:"snippet"`
 	Rank      float64 `json:"rank"`
+	// At is when the matched message was written (the session's start for a
+	// title hit, or a source that records no message times).
+	At int64 `json:"at_ms,omitempty"`
 }
 
 func (h Hit) StartedTime() time.Time { return time.UnixMilli(h.StartedAt) }
+
+// when is the hit's time for paging and "newest": the message's own, else
+// its session's start.
+func (h Hit) when() int64 {
+	if h.At != 0 {
+		return h.At
+	}
+	return h.StartedAt
+}
 
 func (ix *Index) Search(query string, opts SearchOpts) ([]Hit, error) {
 	if strings.TrimSpace(query) == "" {
@@ -1265,12 +1294,71 @@ func (ix *Index) Search(query string, opts SearchOpts) ([]Hit, error) {
 	}
 	terms := ftsTerms(query)
 	// AND first: cheap and precise. Only when nothing matches all terms does
-	// the expensive any-of-these OR pass run (keyword dumps, partial recall).
+	// the any-of-these OR pass run (keyword dumps, partial recall), and then
+	// only over the words that carry meaning (see orTerms) and a bounded set
+	// of candidates (see searchAny).
 	hits, err := ix.searchMatch(strings.Join(terms, " "), opts)
 	if err == nil && len(hits) == 0 && len(terms) > 1 {
-		hits, err = ix.searchMatch(strings.Join(terms, " OR "), opts)
+		if any := orTerms(terms); len(any) > 0 {
+			hits, err = ix.searchAny(any, opts)
+		}
 	}
 	return hits, err
+}
+
+// orCandidates bounds the OR pass: it ranks at most this many matching rows,
+// the most recently indexed. ORing "report moves to 7:00 AM PT" once ranked
+// every message holding any of those words — 8s with --since, 33s under load.
+const orCandidates = 4000
+
+// searchAny runs terms as an OR query over at most orCandidates rows. FTS5
+// walks a match's rowids without reading any row, so finding the cutoff is
+// cheap; the rowid bound then keeps ranking, filtering and snippets small.
+func (ix *Index) searchAny(terms []string, opts SearchOpts) ([]Hit, error) {
+	q := strings.Join(terms, " OR ")
+	var cutoff int64
+	err := ix.db.QueryRow(`SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?
+		ORDER BY rowid DESC LIMIT 1 OFFSET ?`, withDays(q, opts), orCandidates-1).Scan(&cutoff)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	opts.minRowid = cutoff
+	return ix.searchMatch(q, opts)
+}
+
+// orStopwords never decide what a message is about, and they match most of
+// the index: ORing them in ranks nearly every row.
+var orStopwords = map[string]bool{}
+
+func init() {
+	for _, w := range strings.Fields(`the and for with that this from have has had was were are not but
+		you your our all any can will would should could what when where which who whom why how into
+		onto about than then them they their there here been being its also just only some such more
+		most other out over under very does did doing done get got let lets one two now new please
+		able after before again each few off once same she her him his own too yes via per`) {
+		orStopwords[w] = true
+	}
+}
+
+// orTerms keeps the terms worth ORing: each needs one word of three or more
+// characters that is not a stopword. "to", "AM", "PT" and "7:00" go.
+func orTerms(terms []string) []string {
+	var out []string
+	for _, t := range terms {
+		keep := false
+		for _, w := range strings.FieldsFunc(strings.ToLower(t), func(r rune) bool {
+			return !unicode.IsLetter(r) && !unicode.IsNumber(r)
+		}) {
+			if utf8.RuneCountInString(w) >= 3 && !orStopwords[w] {
+				keep = true
+				break
+			}
+		}
+		if keep {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 func (ix *Index) searchMatch(ftsQuery string, opts SearchOpts) ([]Hit, error) {
@@ -1296,28 +1384,40 @@ func (ix *Index) searchMatch(ftsQuery string, opts SearchOpts) ([]Hit, error) {
 		where = append(where, "(s.project = ? OR s.project LIKE ? || '/%')")
 		args = append(args, opts.Project, opts.Project)
 	}
-	if opts.After > 0 {
-		where = append(where, "s.started_at >= ?")
-		args = append(args, opts.After)
-	}
-	if opts.Before > 0 {
-		where = append(where, "s.started_at < ?")
-		args = append(args, opts.Before)
-	}
 	if clause, tagArgs := tagFilterClause("s.id", opts.Tags); clause != "" {
 		where = append(where, clause)
 		args = append(args, tagArgs...)
+	}
+
+	// Time bounds apply to when a message was said, not when its session
+	// began: a pane lives for days, and --since 2d used to hide most of today.
+	// A title hit counts when the session was active inside the window.
+	bodyWhere := append([]string{}, where...)
+	bodyArgs := append([]any{}, args...)
+	bodyArgs[0] = withDays(ftsQuery, opts)
+	titleWhere := append([]string{"sessions_fts MATCH ?"}, where[1:]...)
+	titleArgs := append([]any{ftsQuery}, args[1:]...)
+	if opts.After > 0 {
+		bodyWhere = append(bodyWhere, msgTimeSQL+" >= ?")
+		bodyArgs = append(bodyArgs, opts.After)
+		titleWhere = append(titleWhere, "MAX(COALESCE(s.ended_at,0), COALESCE(s.started_at,0)) >= ?")
+		titleArgs = append(titleArgs, opts.After)
+	}
+	if opts.Before > 0 {
+		bodyWhere = append(bodyWhere, msgTimeSQL+" < ?")
+		bodyArgs = append(bodyArgs, opts.Before)
+		titleWhere = append(titleWhere, "s.started_at < ?")
+		titleArgs = append(titleArgs, opts.Before)
+	}
+	if opts.minRowid > 0 {
+		bodyWhere = append(bodyWhere, "f.rowid >= ?")
+		bodyArgs = append(bodyArgs, opts.minRowid)
 	}
 
 	limit := opts.Limit
 	if limit <= 0 {
 		limit = 30
 	}
-	args = append(args, limit)
-
-	bodyWhere := append([]string{}, where...)
-	titleWhere := append([]string{"sessions_fts MATCH ?"}, where[1:]...)
-	titleArgs := append([]any{ftsQuery}, args[1:len(args)-1]...)
 
 	// A title match says "this session is relevant". Scoped to one session that
 	// is already known, so the row is pure noise: it occupies a hit slot and, with
@@ -1329,7 +1429,8 @@ func (ix *Index) searchMatch(ftsQuery string, opts SearchOpts) ([]Hit, error) {
          COALESCE(s.started_at,0),
          -1 AS idx, 'title' AS role,
          '['||snippet(sessions_fts, 1, '«', '»', '…', 12)||']' AS snippet,
-         bm25(sessions_fts) * 1.4 AS rank   -- title hits get a small boost
+         bm25(sessions_fts) * 1.4 AS rank,   -- title hits get a small boost
+         COALESCE(s.started_at,0) AS at
     FROM sessions_fts JOIN sessions s ON s.id = sessions_fts.session_pk
    WHERE ` + strings.Join(titleWhere, " AND ")
 	if opts.SessionID != "" {
@@ -1338,23 +1439,24 @@ func (ix *Index) searchMatch(ftsQuery string, opts SearchOpts) ([]Hit, error) {
 	}
 
 	q := `
-SELECT id, source, source_id, project, title, started_at, idx, role, snippet, rank FROM (
+SELECT id, source, source_id, project, title, started_at, idx, role, snippet, rank, at FROM (
   SELECT s.id AS id, s.source AS source, s.source_id AS source_id,
          COALESCE(s.project,'') AS project, COALESCE(s.title,'') AS title,
          COALESCE(s.started_at,0) AS started_at,
          f.idx AS idx, f.role AS role,
          snippet(messages_fts, -1, '«', '»', '…', 12) AS snippet,
-         bm25(messages_fts, 0.0, 0.0, 0.0, 1.0, ` + tailWeightSQL + `) AS rank
+         bm25(messages_fts, 0.0, 0.0, 0.0, 0.0, 1.0, ` + tailWeightSQL + `, 0.0) AS rank,
+         ` + msgTimeSQL + ` AS at
     FROM messages_fts f JOIN sessions s ON s.id = f.session_pk
    WHERE ` + strings.Join(bodyWhere, " AND ") + titleUnion + `
 )
 ORDER BY (rank * 1.0) - (started_at / 1.0e13) ASC
 LIMIT ?`
 
-	allArgs := make([]any, 0, len(args)+len(titleArgs))
-	allArgs = append(allArgs, args[:len(args)-1]...)
+	allArgs := make([]any, 0, len(bodyArgs)+len(titleArgs)+1)
+	allArgs = append(allArgs, bodyArgs...)
 	allArgs = append(allArgs, titleArgs...)
-	allArgs = append(allArgs, args[len(args)-1])
+	allArgs = append(allArgs, limit)
 
 	rows, err := ix.db.Query(q, allArgs...)
 	if err != nil {
@@ -1380,7 +1482,7 @@ func (ix *Index) scanHitsCounted(rows *sql.Rows, opts SearchOpts) ([]Hit, int, e
 		scanned++
 		var h Hit
 		if err := rows.Scan(&h.SessionID, &h.Source, &h.SourceID, &h.Project, &h.Title,
-			&h.StartedAt, &h.MsgIdx, &h.Role, &h.Snippet, &h.Rank); err != nil {
+			&h.StartedAt, &h.MsgIdx, &h.Role, &h.Snippet, &h.Rank, &h.At); err != nil {
 			return nil, 0, err
 		}
 		// Collapsing to one hit per session is right when ranking sessions against
@@ -1402,6 +1504,48 @@ func (ix *Index) scanHitsCounted(rows *sql.Rows, opts SearchOpts) ([]Hit, int, e
 	}
 	return hits, scanned, rows.Err()
 }
+
+// dayToken is the `day` column's value for a time: its UTC day.
+func dayToken(ms int64) string {
+	if ms <= 0 {
+		return ""
+	}
+	return "d" + time.UnixMilli(ms).UTC().Format("20060102")
+}
+
+// maxFilterDays caps how many days a time window may name in the MATCH.
+// Wider windows filter on `at` alone; they keep most of the index anyway.
+const maxFilterDays = 62
+
+// withDays narrows an FTS query to the days a time window covers, so FTS5
+// skips everything outside it before reading a row. The exact bounds still
+// apply on `at`; this is the coarse cut that makes them cheap.
+func withDays(ftsQuery string, opts SearchOpts) string {
+	if opts.After <= 0 {
+		return ftsQuery
+	}
+	end := opts.Before
+	if end <= 0 {
+		end = time.Now().Add(24 * time.Hour).UnixMilli()
+	}
+	first := time.UnixMilli(opts.After).UTC().Truncate(24 * time.Hour)
+	last := time.UnixMilli(end).UTC()
+	var days []string
+	for d := first; !d.After(last); d = d.Add(24 * time.Hour) {
+		if len(days) == maxFilterDays {
+			return ftsQuery
+		}
+		days = append(days, `"`+dayToken(d.UnixMilli())+`"`)
+	}
+	if len(days) == 0 {
+		return ftsQuery
+	}
+	return "(" + ftsQuery + ") AND day : (" + strings.Join(days, " OR ") + ")"
+}
+
+// msgTimeSQL is a matched row's own time, falling back to its session's start
+// for a source that records none.
+const msgTimeSQL = "COALESCE(NULLIF(f.at,0), s.started_at, 0)"
 
 // filtered reports whether the caller narrowed the search to a subset of
 // sessions. Such a search is already cheap — restricting to a session or a repo
@@ -1434,23 +1578,24 @@ func (ix *Index) searchPooled(ftsQuery string, opts SearchOpts) ([]Hit, error) {
 		pool = poolMin
 	}
 	q := `
-SELECT id, source, source_id, project, title, started_at, idx, role, snippet, rank FROM (
+SELECT id, source, source_id, project, title, started_at, idx, role, snippet, rank, at FROM (
   SELECT s.id AS id, s.source AS source, s.source_id AS source_id,
          COALESCE(s.project,'') AS project, COALESCE(s.title,'') AS title,
          COALESCE(s.started_at,0) AS started_at,
-         t.idx AS idx, t.role AS role, t.snippet AS snippet, t.rank AS rank
-    FROM (SELECT f.session_pk AS pk, f.idx AS idx, f.role AS role,
+         t.idx AS idx, t.role AS role, t.snippet AS snippet, t.rank AS rank,
+         COALESCE(NULLIF(t.at,0), s.started_at, 0) AS at
+    FROM (SELECT f.session_pk AS pk, f.idx AS idx, f.role AS role, f.at AS at,
                  snippet(messages_fts, -1, '«', '»', '…', 12) AS snippet,
-                 bm25(messages_fts, 0.0, 0.0, 0.0, 1.0, ` + tailWeightSQL + `) AS rank
+                 bm25(messages_fts, 0.0, 0.0, 0.0, 0.0, 1.0, ` + tailWeightSQL + `, 0.0) AS rank
             FROM messages_fts f
-           WHERE messages_fts MATCH ?
+           WHERE messages_fts MATCH ? AND f.rowid >= ?
            ORDER BY rank LIMIT ?) t
     JOIN sessions s ON s.id = t.pk
   UNION ALL
   SELECT s.id, s.source, s.source_id,
          COALESCE(s.project,''), COALESCE(s.title,''),
          COALESCE(s.started_at,0),
-         -1 AS idx, 'title' AS role, t.snippet, t.rank
+         -1 AS idx, 'title' AS role, t.snippet, t.rank, COALESCE(s.started_at,0)
     FROM (SELECT sessions_fts.session_pk AS pk,
                  '['||snippet(sessions_fts, 1, '«', '»', '…', 12)||']' AS snippet,
                  bm25(sessions_fts) * 1.4 AS rank   -- title hits get a small boost
@@ -1466,7 +1611,7 @@ LIMIT ?`
 	// other sessions matched every term. When that happens, look deeper rather
 	// than under-deliver — the caller asked for more and more exists.
 	for attempt := 0; ; attempt++ {
-		rows, err := ix.db.Query(q, ftsQuery, pool, ftsQuery, pool, pool)
+		rows, err := ix.db.Query(q, ftsQuery, opts.minRowid, pool, ftsQuery, pool, pool)
 		if err != nil {
 			return nil, err
 		}
@@ -1504,7 +1649,8 @@ func (ix *Index) recent(opts SearchOpts) ([]Hit, error) {
 		args = append(args, opts.Project, opts.Project)
 	}
 	if opts.After > 0 {
-		where = append(where, "started_at >= ?")
+		// Active since, not started since: a pane runs for days.
+		where = append(where, "MAX(COALESCE(ended_at,0), COALESCE(started_at,0)) >= ?")
 		args = append(args, opts.After)
 	}
 	if opts.Before > 0 {
@@ -1549,11 +1695,14 @@ func sourceClause(col string) string {
 type SearchOpts struct {
 	Source    string
 	Project   string
-	After     int64 // started_at >= After (lower bound; --since is an alias)
-	Before    int64 // started_at <  Before (upper bound; for keyset paging)
+	After     int64 // message time >= After (lower bound; --since is an alias)
+	Before    int64 // message time <  Before (upper bound; for keyset paging)
 	Limit     int
 	Tags      []string // session must carry ALL of these tags (AND)
 	SessionID string   // restrict to one session (search inside a transcript)
+
+	// minRowid bounds a search to FTS rows at or above it (searchAny).
+	minRowid int64
 }
 
 // tagFilterClause builds a WHERE fragment restricting idCol to sessions that
@@ -1591,8 +1740,11 @@ func ftsTerms(q string) []string {
 	clean := func(s string) string {
 		return strings.Map(func(r rune) rune {
 			switch r {
+			// The tokenizer splits on these, so "7:00" is indexed as 7, 00:
+			// a space keeps the pieces a phrase instead of gluing them into
+			// "700", a token that exists nowhere.
 			case '"', '*', ':', '(', ')':
-				return -1
+				return ' '
 			}
 			return r
 		}, s)
@@ -1605,7 +1757,7 @@ func ftsTerms(q string) []string {
 			continue
 		}
 		for _, f := range strings.Fields(span) {
-			if f = clean(f); f != "" {
+			if f = strings.TrimSpace(clean(f)); f != "" {
 				out = append(out, `"`+f+`"`)
 			}
 		}
@@ -1780,8 +1932,7 @@ func (ix *Index) Related(id string, limit int) ([]Hit, error) {
 	// here, and a session whose six terms co-occur nowhere else got nothing.
 	// Keep the all-terms hits first, then fill the remaining slots from any term.
 	if terms := ftsTerms(query); len(out) < limit && len(terms) > 1 {
-		more, err := ix.searchMatch(strings.Join(terms, " OR "),
-			SearchOpts{Limit: limit + len(seen)})
+		more, err := ix.searchAny(terms, SearchOpts{Limit: limit + len(seen)})
 		if err != nil {
 			return nil, err
 		}

@@ -173,7 +173,7 @@ func TestFtsTerms(t *testing.T) {
 		"import cycle":           `"import"|"cycle"`,
 		`"import cycle"`:         `"import cycle"`,
 		`fix "import cycle" now`: `"fix"|"import cycle"|"now"`,
-		`we:ird (chars)*`:        `"weird"|"chars"`,
+		`we:ird (chars)*`:        `"we ird"|"chars"`, // split as the tokenizer splits
 		``:                       `""`,
 		`"unclosed phrase`:       `"unclosed phrase"`,
 	}

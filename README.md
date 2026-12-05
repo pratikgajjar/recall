@@ -99,7 +99,7 @@ You can put a flag anywhere on the command line.
 |---|---|
 | `--repo PATH` | Search one project and its subfolders. `.` is the Git repository of the current directory. |
 | `--in SESSION-ID` | Search one session. `.` is the current pi session. |
-| `--after WHEN`, `--since WHEN` | Sessions that started after WHEN: `7d`, `YYYY-MM-DD` or epoch milliseconds. |
+| `--after WHEN`, `--since WHEN` | Messages said after WHEN (sessions active since then, with no query): `7d`, `YYYY-MM-DD` or epoch milliseconds. |
 | `--before WHEN` | Sessions that started before WHEN. |
 | `--tag TAG` | Sessions with this tag. Repeat the flag to require all tags. `source:<id>` selects one source, for example `source:pi` or `source:docs`. |
 | `--context N` | Show N messages before and after each hit. |

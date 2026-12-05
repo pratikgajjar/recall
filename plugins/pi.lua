@@ -19,6 +19,21 @@ local function arg_summary(input)
   return nil
 end
 
+-- A call that sends a message (Slack post, agent message) is rendered as the
+-- message, so what an agent said can be found by its words. Mirrors
+-- toolCallText in transcript.go, except that Go also reads codemode scripts.
+local function sent_body(input)
+  if type(input) ~= "table" then return nil end
+  for _, k in ipairs({ "text", "message" }) do
+    local v = input[k]
+    if type(v) == "string" and v:match("%S") then
+      if #v > 4000 then v = v:sub(1, 4000) .. "\u{2026}" end
+      return v
+    end
+  end
+  return nil
+end
+
 local function flatten(c)
   if type(c) == "string" then return c end
   if type(c) ~= "table" then return "" end
@@ -28,7 +43,7 @@ local function flatten(c)
       out[#out + 1] = p.text
     elseif p.type == "toolCall" and p.name and p.name ~= "" then
       local __m = "[tool:" .. p.name .. "]"
-      local __a = arg_summary(p.arguments)
+      local __a = sent_body(p.arguments) or arg_summary(p.arguments)
       if __a then __m = __m .. " " .. __a end
       out[#out + 1] = __m
     elseif p.type == "toolResult" then
@@ -66,6 +81,18 @@ return {
       -- Last model wins: what the session ended up running on.
       st.model = recall.get(line, "modelId") or st.model
       return nil
+    end
+    if t == "custom_message" then
+      -- What an extension delivers into the conversation: Slack replies,
+      -- agent messages, wakeups. Indexed as user turns tagged by sender.
+      if recall.get(line, "display") == false then return nil end
+      local text = flatten(recall.get(line, "content"))
+      if text == "" then return nil end
+      return {
+        role = "user:" .. (recall.get(line, "customType") or ""),
+        ts = recall.time(recall.get(line, "timestamp"), "rfc3339"),
+        text = text,
+      }
     end
     if t ~= "message" then return nil end
 

@@ -124,6 +124,68 @@ const toolArgMax = 70
 // The N/TOTAL that used to sit here was dropped: TOTAL is already in the
 // session header one line above, and repeating it cost ~20k characters across a
 // measured workload for no information.
+// sentBodyMax caps the posted text kept from one tool call. A Slack post or an
+// agent message is what the agent said, so it is kept whole up to this.
+const sentBodyMax = 4000
+
+// sentBodyKeys hold the text a call sends to a person or another agent:
+// mcp__s__say/tell and slack_say carry "text", intercom carries "message".
+var sentBodyKeys = []string{"text", "message"}
+
+// codeSentBody finds `text: "..."` and `message: '...'` arguments inside
+// codemode JavaScript, where agents post most of their Slack messages.
+var codeSentBody = regexp.MustCompile(`\b(?:text|message)\s*:\s*("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|` + "`(?:[^`\\\\]|\\\\.)*`" + `)`)
+
+// toolCallText renders a tool call's arguments for the transcript and index:
+// the identifying argument, clipped (argSummary), or, for a call that sends a
+// message, the message itself. Without it a Slack post an agent made could not
+// be found by its words.
+func toolCallText(name string, raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var m map[string]any
+	if JSONUnmarshal(raw, &m) != nil {
+		return ""
+	}
+	var body []string
+	for _, k := range sentBodyKeys {
+		if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
+			body = append(body, v)
+			break
+		}
+	}
+	if code, ok := m["code"].(string); ok && len(body) == 0 {
+		for _, g := range codeSentBody.FindAllStringSubmatch(code, 20) {
+			if s := unquoteJS(g[1]); strings.TrimSpace(s) != "" {
+				body = append(body, s)
+			}
+		}
+	}
+	if len(body) == 0 {
+		return argSummary(raw)
+	}
+	s := strings.Join(body, "\n")
+	if len(s) > sentBodyMax {
+		s = clipUTF8(s, sentBodyMax) + "\u2026"
+	}
+	return s
+}
+
+// unquoteJS reads a JavaScript string literal well enough for search: JSON
+// escapes for double quotes, the common escapes otherwise.
+func unquoteJS(lit string) string {
+	if len(lit) < 2 {
+		return ""
+	}
+	if lit[0] == '"' {
+		if s, err := strconv.Unquote(lit); err == nil {
+			return s
+		}
+	}
+	return strings.NewReplacer(`\n`, "\n", `\t`, "\t", `\'`, "'", `\"`, `"`, "\\`", "`", `\\`, `\`).Replace(lit[1 : len(lit)-1])
+}
+
 func roleLabel(role string) string {
 	base, tool, hasTool := strings.Cut(role, ":")
 	label := base
@@ -138,9 +200,11 @@ func roleLabel(role string) string {
 
 func canonicalRole(r string) string {
 	rl := strings.ToLower(r)
-	switch rl {
+	// A qualified role ("user:sova-slack", a message an extension delivered
+	// into the conversation) filters as its base.
+	switch base, _, _ := strings.Cut(rl, ":"); base {
 	case "user", "assistant":
-		return rl
+		return base
 	}
 	if strings.Contains(rl, "tool") || strings.Contains(rl, "function_call") || strings.Contains(rl, "function_result") {
 		return "tool"
