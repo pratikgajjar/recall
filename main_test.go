@@ -6,6 +6,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
+
+	lua "github.com/yuin/gopher-lua"
 )
 
 // --json used to silently swallow --context, so a caller asking for context got
@@ -49,5 +52,47 @@ func TestRemovedMCPSubcommandSaysSo(t *testing.T) {
 	out, _ = cmd.CombinedOutput()
 	if strings.Contains(string(out), "was removed") {
 		t.Errorf("`recall find mcp` hit the removal notice instead of searching: %s", out)
+	}
+}
+
+func TestTruncatePreservesUTF8(t *testing.T) {
+	// Multi-byte CJK titles used to be sliced by byte offset (s[:n-1]), cutting
+	// mid-character and emitting invalid UTF-8 sequences in CLI output.
+	s := "迁移海龟汤项目并排查磁盘清理方案与自动归档任务"
+	for _, n := range []int{0, 1, 2, 5, 10, 60} {
+		got := truncate(s, n)
+		if !utf8.ValidString(got) {
+			t.Fatalf("truncate(%q, %d) produced invalid UTF-8: %x", s, n, got)
+		}
+		if utf8.RuneCountInString(got) > n {
+			t.Fatalf("truncate(%q, %d) rune count = %d, want <= %d", s, n, utf8.RuneCountInString(got), n)
+		}
+	}
+	if got := truncate("磁盘清理方案", 4); got != "磁盘清…" {
+		t.Fatalf("truncate CJK = %q, want %q", got, "磁盘清…")
+	}
+	if got := truncate("hello", 5); got != "hello" {
+		t.Fatalf("truncate exact ASCII = %q, want %q", got, "hello")
+	}
+}
+
+func TestLuaTruncatePreservesUTF8(t *testing.T) {
+	L := lua.NewState()
+	defer L.Close()
+	L.SetGlobal("truncate", L.NewFunction(luaTruncate))
+	s := "磁盘清理方案"
+	// 7 bytes lands inside the 3rd CJK rune (bytes 6..9); must back off to byte 6 ("磁盘").
+	if err := L.DoString(`out = truncate("` + s + `", 7)`); err != nil {
+		t.Fatalf("lua truncate: %v", err)
+	}
+	got := L.GetGlobal("out").String()
+	if !utf8.ValidString(got) {
+		t.Fatalf("luaTruncate produced invalid UTF-8: %x", got)
+	}
+	if len(got) > 7 {
+		t.Fatalf("luaTruncate len = %d, want <= 7", len(got))
+	}
+	if got != "磁盘" {
+		t.Fatalf("luaTruncate = %q, want %q", got, "磁盘")
 	}
 }
