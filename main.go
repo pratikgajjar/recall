@@ -231,6 +231,9 @@ func defaultAdapters() []Adapter {
 	home, _ := os.UserHomeDir()
 	ads := []Adapter{
 		&CodexAdapter{Root: filepath.Join(home, ".codex", "sessions")},
+		// Codex prunes old rollouts into a second tree; same format, own source id
+		// so `codex prune` never looks like "sessions disappeared".
+		&CodexAdapter{Root: filepath.Join(home, ".codex", "archived_sessions"), SourceID: "codex-archived"},
 		&PiAdapter{Root: filepath.Join(home, ".pi", "agent", "sessions"),
 			More:  []string{filepath.Join(home, ".pi", "agent", "subagents")},
 			Store: newSovaStore(),
