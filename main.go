@@ -1554,13 +1554,48 @@ func runSessions(args []string) error {
 // runSourceAlias backs `recall memory` and `recall skill`: find within one
 // source. An exact title, or a search with a single result, prints that
 // document instead of a hit list.
+// newestReadable is the newest document titled q that its source still has.
+// Read handles cannot prune, so a deleted document stays indexed until
+// `recall index --full --prune`; newest-first alone printed such a ghost, or
+// the copy from a since-deleted checkout, instead of the live one.
+func newestReadable(ix *Index, source, q string, readable func(source, sourceID string) bool) string {
+	rows, err := ix.db.Query(`SELECT id, source, source_id FROM sessions WHERE `+sourceClause("source")+` AND title = ?
+		ORDER BY started_at DESC LIMIT 50`, source, source, q)
+	if err != nil {
+		return ""
+	}
+	type cand struct{ id, source, sourceID string }
+	var cands []cand
+	for rows.Next() {
+		var c cand
+		if rows.Scan(&c.id, &c.source, &c.sourceID) == nil {
+			cands = append(cands, c)
+		}
+	}
+	rows.Close()
+	for _, c := range cands {
+		if readable(c.source, c.sourceID) {
+			return c.id
+		}
+	}
+	return ""
+}
+
+// sourceHas reports whether the adapter that wrote a session can still read it.
+func sourceHas(source, sourceID string) bool {
+	ad := adapterFor(source)
+	if ad == nil {
+		return true
+	}
+	_, err := ad.Fetch(context.Background(), sourceID)
+	return err == nil
+}
+
 func runSourceAlias(source string, args []string) error {
 	q := strings.Join(args, " ")
 	if q != "" && !strings.Contains(" "+q, " -") {
 		if ix, err := openIndexRead(defaultIndexPath()); err == nil {
-			var id string
-			_ = ix.db.QueryRow(`SELECT id FROM sessions WHERE `+sourceClause("source")+` AND title = ?
-				ORDER BY started_at DESC LIMIT 1`, source, source, q).Scan(&id)
+			id := newestReadable(ix, source, q, sourceHas)
 			// A document can hit twice (title and body), so look at three.
 			hits, _ := ix.Search(q, SearchOpts{Source: source, Limit: 3})
 			docs := map[string]bool{}
