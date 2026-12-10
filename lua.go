@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bytedance/sonic"
 	lua "github.com/yuin/gopher-lua"
@@ -704,12 +705,16 @@ func luaTime(L *lua.LState) int {
 	return 1
 }
 
-// recall.truncate(s, n) -> s capped to n bytes.
+// recall.truncate(s, n) -> s capped to at most n bytes on a valid UTF-8 boundary.
 func luaTruncate(L *lua.LState) int {
 	s := L.CheckString(1)
 	n := L.CheckInt(2)
 	if n >= 0 && len(s) > n {
-		s = s[:n]
+		cut := n
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		s = s[:cut]
 	}
 	L.Push(lua.LString(s))
 	return 1
