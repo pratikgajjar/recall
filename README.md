@@ -346,11 +346,19 @@ recall plugin install obsidian     # copy a bundled plugin to ~/.recall/plugins
 recall plugin test my.lua sample   # show the records that a plugin makes from a file
 ```
 
-Bundled plugins: `obsidian`, `memory`, `sova-memory`, `skill`, and Lua versions of `pi`,
-`claude`, `codex`, `cursor` and `cursor-agent`. A plugin with the same `id` as
+Bundled plugins: `obsidian`, `memory`, `sova-memory`, `skill`, native JSONL
+adapters for `droid`, `grok`, `kimi`, and `omp`, plus Lua versions of `pi`,
+`claude`, `codex`, `cursor`, and `cursor-agent`. A plugin with the same `id` as
 a built-in adapter replaces it. Use this to change a source without a new
-build. Tests check that the Lua versions of `pi`, `claude`, `codex` and
+build. Tests check that the Lua versions of `pi`, `claude`, `codex`, and
 `cursor` give the same records as the Go adapters.
+
+| Plugin | Reads | Storage |
+|---|---|---|
+| `droid` | Factory Droid (`droid resume`) | `~/.factory/sessions/<cwd>/*.jsonl` |
+| `grok` | Grok Build (`grok --resume`) | `~/.grok/sessions/<cwd>/<id>/chat_history.jsonl` |
+| `kimi` | Kimi Code (`kimi -S`) | `~/.kimi-code/sessions/<ws>/session_<id>/agents/*/wire.jsonl` |
+| `omp` | Oh My Pi (`omp --resume`) | `~/.omp/agent/sessions/<cwd>/*.jsonl` |
 
 See [`plugins/`](plugins/) for examples and
 [`architecture.md`](architecture.md) for the full contract.
