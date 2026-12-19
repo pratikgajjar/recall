@@ -5,13 +5,15 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 )
 
-// fakeMemory serves notes the way Sova's GET /memory does: the ones written
+// fakeMemory serves notes over HTTP: the ones written
 // after ?since, oldest write first, one JSON object per line.
 type fakeMemory struct {
 	mu    sync.Mutex
@@ -42,12 +44,12 @@ func (f *fakeMemory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func sovaMemoryAdapter(t *testing.T, url string) *luaAdapter {
 	t.Helper()
-	man, err := readLuaManifest("plugins/sova-memory.lua")
+	man, err := readLuaManifest("testdata/http-notes.lua")
 	if err != nil {
 		t.Fatal(err)
 	}
 	man.url = url + "/memory?since={since}"
-	return &luaAdapter{path: "plugins/sova-memory.lua", man: man}
+	return &luaAdapter{path: "testdata/http-notes.lua", man: man}
 }
 
 // TestLuaHTTPSovaMemory: one document per subject with its notes in time
@@ -130,12 +132,12 @@ func TestCheckLocalURL(t *testing.T) {
 	}
 }
 
-// TestSourceFamily: source:memory also selects sova-memory, so `recall
+// TestSourceFamily: source:memory also selects work-memory, so `recall
 // memory` searches every memory source; other sources stay exact.
 func TestSourceFamily(t *testing.T) {
 	ix := newTestIndex(t)
 	ctx := context.Background()
-	for _, src := range []string{"memory", "sova-memory", "pi"} {
+	for _, src := range []string{"memory", "work-memory", "pi"} {
 		s := []Session{{SourceID: src + "-doc", Title: src + " doc", StartedAt: 1, MsgCount: 1}}
 		m := []Message{{SourceID: src + "-doc", Role: "memory", TS: 1, Text: "quokka fact from " + src}}
 		if err := ix.IngestBatch(ctx, src, s, m); err != nil {
@@ -150,11 +152,120 @@ func TestSourceFamily(t *testing.T) {
 	for _, h := range hits {
 		got[h.Source] = true
 	}
-	if !got["memory"] || !got["sova-memory"] || got["pi"] {
+	if !got["memory"] || !got["work-memory"] || got["pi"] {
 		t.Fatalf("source:memory selected %v", got)
 	}
 	hits, _ = ix.Search("quokka", SearchOpts{Source: "pi"})
 	if len(hits) != 1 || hits[0].Source != "pi" {
 		t.Fatalf("source:pi selected %+v", hits)
+	}
+}
+
+// TestForgetSource: removing a plugin forgets its documents and only its.
+func TestForgetSource(t *testing.T) {
+	ix := newTestIndex(t)
+	ctx := context.Background()
+	for _, src := range []string{"work-memory", "pi"} {
+		s := []Session{{SourceID: src + "-doc", Title: src + " doc", StartedAt: 1, MsgCount: 1}}
+		m := []Message{{SourceID: src + "-doc", Role: "memory", TS: 1, Text: "wombat fact from " + src}}
+		if err := ix.IngestBatch(ctx, src, s, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := ix.SetMeta("ckpt:work-memory", "cursor"); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := ix.ForgetSource("work-memory"); err != nil || n != 1 {
+		t.Fatalf("ForgetSource = %d, %v; want 1", n, err)
+	}
+	// A kept checkpoint made a reinstalled plugin index nothing until --full.
+	if got := ix.GetMeta("ckpt:work-memory"); got != "" {
+		t.Fatalf("checkpoint kept: %q", got)
+	}
+	hits, err := ix.Search("wombat", SearchOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 1 || hits[0].Source != "pi" {
+		t.Fatalf("after forgetting work-memory: %+v", hits)
+	}
+}
+
+// TestPluginRemoveKeepsWhatAnotherAdapterOwns: removing a plugin that
+// overrides a built-in, or shares an id with another plugin, deletes only the
+// file; a name that is not a bare stem is refused.
+func TestPluginRemoveKeepsWhatAnotherAdapterOwns(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	path := filepath.Join(home, "index.sqlite")
+	t.Setenv("RECALL_INDEX", path)
+	dir := filepath.Join(home, ".recall", "plugins")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	plugin := func(file, id string) {
+		src := "return { id = \"" + id + "\", kind = \"file\", roots = { \"~/notes\" }, glob = \"*.md\",\n" +
+			"  file = function(doc) return { id = doc.path }, {} end }\n"
+		if err := os.WriteFile(filepath.Join(dir, file), []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plugin("claude.lua", "claude")
+	plugin("notes.lua", "memory")
+	plugin("notes2.lua", "memory")
+	if err := os.WriteFile(filepath.Join(home, "victim.lua"), []byte("return { id = \"memory\" }"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ix, err := openIndex(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for _, src := range []string{"claude", "memory"} {
+		s := []Session{{SourceID: src + "-doc", Title: src, StartedAt: 1, MsgCount: 1}}
+		m := []Message{{SourceID: src + "-doc", Role: "user", TS: 1, Text: "kestrel " + src}}
+		if err := ix.IngestBatch(ctx, src, s, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ix.Close()
+
+	for _, bad := range []string{"../victim", "../../victim", ".hidden", "a/b"} {
+		if err := runPluginRemove([]string{bad}); err == nil {
+			t.Fatalf("remove %q: want an error", bad)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(home, "victim.lua")); err != nil {
+		t.Fatalf("victim.lua deleted: %v", err)
+	}
+	for _, name := range []string{"claude", "notes"} {
+		if err := runPluginRemove([]string{name}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, name+".lua")); !os.IsNotExist(err) {
+			t.Fatalf("%s.lua still installed: %v", name, err)
+		}
+	}
+	ix, err = openIndexRead(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { ix.Close() }()
+	hits, err := ix.Search("kestrel", SearchOpts{})
+	if err != nil || len(hits) != 2 {
+		t.Fatalf("documents another adapter owns were forgotten: %+v, %v", hits, err)
+	}
+	ix.Close()
+	// The last plugin with an id takes its documents with it.
+	if err := runPluginRemove([]string{"notes2"}); err != nil {
+		t.Fatal(err)
+	}
+	ix, err = openIndexRead(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hits, err = ix.Search("kestrel", SearchOpts{})
+	if err != nil || len(hits) != 1 || hits[0].Source != "claude" {
+		t.Fatalf("after the last memory plugin went: %+v, %v", hits, err)
 	}
 }

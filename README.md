@@ -86,7 +86,7 @@ recall stats                       sessions, messages, tokens and cost
 recall index [--full] [--prune] [--wait] [--compact]
                                    update the index
 recall memory|skill [terms]        search memory or skill files; an exact title shows the file
-recall plugin list|install|test    manage Lua plugins
+recall plugin list|install|remove|test  manage Lua plugins
 recall skill install [DIR]         install or update the agent skill
 recall doctor                      show sources, index size and skill status
 ```
@@ -268,7 +268,7 @@ Each source that makes the contract gets these functions from recall:
 - `show`, `related`, `tags`, `--repo`, `--json` and `stats`
 - A `source:<id>` facet, for example `--tag source:docs`. It also selects
   the sources named `<name>-<id>`, so `recall memory` searches `memory` and
-  `sova-memory`.
+  a `work-memory` plugin.
 
 ### Write a plugin
 
@@ -343,10 +343,11 @@ indexes the other sources.
 ```bash
 recall plugin list                 # show bundled and installed plugins
 recall plugin install obsidian     # copy a bundled plugin to ~/.recall/plugins
+recall plugin remove obsidian      # delete it and forget what it indexed
 recall plugin test my.lua sample   # show the records that a plugin makes from a file
 ```
 
-Bundled plugins: `obsidian`, `memory`, `sova-memory`, `skill`, and Lua versions of `pi`,
+Bundled plugins: `obsidian`, `memory`, `skill`, and Lua versions of `pi`,
 `claude`, `codex`, `cursor` and `cursor-agent`. A plugin with the same `id` as
 a built-in adapter replaces it. Use this to change a source without a new
 build. Tests check that the Lua versions of `pi`, `claude`, `codex` and

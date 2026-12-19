@@ -1,4 +1,5 @@
--- sova-memory.lua — index the notes in Sova's memory, one document per subject.
+-- http-notes.lua — test fixture for a kind = "http" plugin. It was Sova's
+-- memory source; Sova no longer serves GET /memory.
 --
 -- Sova keeps the notes; this index is a cache of them. Sova serves its
 -- owner's notes as JSONL at GET /memory?since=<ms> (since = the last wroteMs

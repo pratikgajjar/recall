@@ -193,14 +193,14 @@ yet a replacement for `cursor.go`.
 
 ## Local services: the `http` kind
 
-A service on this machine (Sova's memory, say) is the source of truth; the
+A service on this machine is the source of truth; the
 index is a cache of it. The host does the request and the plugin only
 transforms the body, so the wire still never enters Lua:
 
 ```lua
 return {
-  id = "sova-memory", kind = "http",
-  url = "http://127.0.0.1:7717/memory?since={since}", -- loopback only
+  id = "notes", kind = "http",
+  url = "http://127.0.0.1:7717/notes?since={since}", -- loopback only
   docs = function(body, st) ... st.since = <next cursor>; return docs end,
 }
 ```
@@ -217,10 +217,10 @@ return {
   is skipped. A URL that is not localhost or a loopback address is refused at
   load.
 
-`plugins/sova-memory.lua` makes one document per subject: title = the
+`testdata/http-notes.lua` makes one document per subject: title = the
 subject, messages = its notes in time order. A source named `<x>-memory` is in
 the `memory` family (`source:memory` selects it), so `recall memory` searches
-Sova's notes and the memory files together.
+it and the memory files together.
 
 ## What's next
 

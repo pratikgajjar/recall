@@ -1686,7 +1686,7 @@ func (ix *Index) recent(opts SearchOpts) ([]Hit, error) {
 }
 
 // sourceClause selects a source and its family, the sources named
-// <anything>-<source>: source:memory also selects sova-memory, so
+// <anything>-<source>: source:memory also selects work-memory, so
 // `recall memory` covers every memory source. It takes the source twice.
 func sourceClause(col string) string {
 	return "(" + col + " = ? OR " + col + " LIKE '%-' || ?)"
@@ -2255,6 +2255,60 @@ func (ix *Index) ForgetSession(id string) error {
 		}
 	}
 	return tx.Commit()
+}
+
+// ForgetSource removes every session of one source and its checkpoint, in one
+// transaction: a reinstalled plugin then scans from the start instead of
+// treating unchanged files as already indexed. Tags stay: they are user data.
+func (ix *Index) ForgetSource(source string) (int, error) {
+	ctx := context.Background()
+	tx, err := ix.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM sessions WHERE source = ?`, source)
+	if err != nil {
+		return 0, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	dropper, err := prepareFTSDropper(ctx, tx)
+	if err != nil {
+		return 0, err
+	}
+	defer dropper.Close()
+	for _, id := range ids {
+		if err := dropper.drop(id); err != nil {
+			return 0, err
+		}
+		for _, q := range []string{
+			`DELETE FROM sessions_fts WHERE session_pk = ?`,
+			`DELETE FROM sessions WHERE id = ?`,
+		} {
+			if _, err := tx.ExecContext(ctx, q, id); err != nil {
+				return 0, err
+			}
+		}
+	}
+	if err := addStale(ctx, tx, dropper.deleted); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM meta WHERE k = ?`, "ckpt:"+source); err != nil {
+		return 0, err
+	}
+	return len(ids), tx.Commit()
 }
 
 // PruneMissing removes sessions of one source that a completed full scan never
