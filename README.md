@@ -42,7 +42,7 @@ one static Go binary. It does not need CGO.
 ```bash
 recall index                 # build the index (about 1 minute for 6,000 sessions)
 recall doctor                # show the sources that recall found
-recall "flaky checkout test" # search
+recall find "flaky checkout test" # search
 ```
 
 ![recall find shows ranked hits from pi, Claude Code and Codex; --context shows the messages around a hit](docs/cli.png)
@@ -73,19 +73,13 @@ to find how we fixed the flaky checkout test."_
 ## Commands
 
 ```
-recall <query>                     search; show ranked hits (alias: find)
-recall last [--repo P]             show the most recent matching session
+recall find <query>                search; show ranked hits
 recall show <session-id>           show one session, read again from its source
-recall sessions                    list sessions without their messages
-recall related <session-id>        find sessions about the same topic
 recall open <session-id>           open the session in its own tool
-recall tag <session-id|.> <tag>... add tags (. = the current pi session)
-recall tag -d <session-id> <tag>...  remove tags
-recall tag [-l]                    list tags and their counts
 recall stats                       sessions, messages, tokens and cost
 recall index [--full] [--prune] [--wait] [--compact]
                                    update the index
-recall memory|skill [terms]        search memory or skill files; an exact title shows the file
+recall memory [terms]              search memory files; an exact title shows the file
 recall plugin list|install|remove|test  manage Lua plugins
 recall skill install [DIR]         install or update the agent skill
 recall doctor                      show sources, index size and skill status
@@ -101,10 +95,16 @@ You can put a flag anywhere on the command line.
 | `--in SESSION-ID` | Search one session. `.` is the current pi session. |
 | `--after WHEN`, `--since WHEN` | Messages said after WHEN (sessions active since then, with no query): `7d`, `YYYY-MM-DD` or epoch milliseconds. |
 | `--before WHEN` | Sessions that started before WHEN. |
-| `--tag TAG` | Sessions with this tag. Repeat the flag to require all tags. `source:<id>` selects one source, for example `source:pi` or `source:docs`. |
+| `--tag source:<id>` | One source, for example `source:pi` or `source:docs`. Tags written before v0.13.0 also still filter. |
 | `--context N` | Show N messages before and after each hit. |
 | `--limit N` | Show at most N hits. The default is 30. |
 | `--json` | Write JSON. |
+
+In a pi shell, `find` leaves out the calling session (`PI_SESSION_ID`): its
+own transcript holds the words just typed. Search it with `--in .`.
+
+A first word that is not a command is an error, not a search: `recall read`
+fails and names `recall find read`. A query with spaces still searches.
 
 Text output ends with `next:` and `prev:` lines. Each line is a complete
 command for the next page of results.
@@ -113,7 +113,7 @@ If `--repo` or a time flag removes all hits, recall says so. It also gives
 the newest hit outside the filter and the command without the filter:
 
 ```
-$ recall "flaky checkout" --since 7d
+$ recall find "flaky checkout" --since 7d
 no matches
 // 3 hits are outside the time range. The newest is from 2026-10-24 in ~/code/shop-api. To search them: recall find "flaky checkout" --limit 30
 ```
@@ -127,7 +127,7 @@ happened.
 Some sessions have thousands of messages. Do not read all of them.
 
 1. To find a topic in a session, search the session:
-   `recall "pool timeout" --in pi:019f... --context 3`.
+   `recall find "pool timeout" --in pi:019f... --context 3`.
 2. To see the structure of a session, use `recall show <id> --outline`.
    The outline shows one line for each turn. It shows a run of tool calls
    as one line.
@@ -140,24 +140,6 @@ position. Output has limits. A session with more than 200 messages shows the
 outline first. A read stops at 20,000 characters and tells you the next
 range. A tool result stops at 600 characters. Use `--tool-chars 0` to see all
 of it.
-
-### Tags
-
-A tag marks a session so that you can find it again. Tags are in their own
-table. `recall index --full` does not remove them.
-
-```bash
-recall tag . deploy-rca                     # tag the current pi session
-recall tag claude:94b0155c-... deploy-rca   # tag a session by its id
-recall sessions --tag deploy-rca            # list the tagged sessions
-recall sessions --tag deploy-rca --tag source:pi
-```
-
-`source:` is a reserved prefix. recall sets it from the session. You cannot
-add it as a tag.
-
-`.` uses the `PI_SESSION_ID` variable that pi sets. If the variable is not
-set, give the session id.
 
 ### Tokens and cost
 
@@ -259,13 +241,13 @@ change into a list of text records. All sources use one contract:
 
 The built-in adapters for pi, Claude Code, Codex and Cursor are Go code that
 makes this contract. A Lua plugin makes the same contract without a new build
-of recall. `recall memory` and `recall skill` are Lua plugins.
+of recall. `recall memory` is a Lua plugin.
 
 Each source that makes the contract gets these functions from recall:
 
 - BM25 search with `recall find`, with the same ranking as the chat sources
 - Incremental scans: recall reads only new lines or changed files
-- `show`, `related`, `tags`, `--repo`, `--json` and `stats`
+- `show`, `--repo`, `--json` and `stats`
 - A `source:<id>` facet, for example `--tag source:docs`. It also selects
   the sources named `<name>-<id>`, so `recall memory` searches `memory` and
   a `work-memory` plugin.
@@ -296,7 +278,7 @@ Then test it, index and search:
 ```bash
 recall plugin test ~/.recall/plugins/docs.lua ~/code/api/docs/runbook.md
 recall index
-recall "rotate postgres password" --tag source:docs
+recall find "rotate postgres password" --tag source:docs
 ```
 
 recall does not go into `.git`, `node_modules` or `vendor` directories.
@@ -347,7 +329,7 @@ recall plugin remove obsidian      # delete it and forget what it indexed
 recall plugin test my.lua sample   # show the records that a plugin makes from a file
 ```
 
-Bundled plugins: `obsidian`, `memory`, `skill`, and Lua versions of `pi`,
+Bundled plugins: `obsidian`, `memory`, and Lua versions of `pi`,
 `claude`, `codex`, `cursor` and `cursor-agent`. A plugin with the same `id` as
 a built-in adapter replaces it. Use this to change a source without a new
 build. Tests check that the Lua versions of `pi`, `claude`, `codex` and
