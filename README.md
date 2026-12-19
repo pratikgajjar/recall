@@ -268,7 +268,7 @@ Each source that makes the contract gets these functions from recall:
 - `show`, `related`, `tags`, `--repo`, `--json` and `stats`
 - A `source:<id>` facet, for example `--tag source:docs`. It also selects
   the sources named `<name>-<id>`, so `recall memory` searches `memory` and
-  `sova-memory`.
+  a `work-memory` plugin.
 
 ### Write a plugin
 
@@ -346,7 +346,7 @@ recall plugin install obsidian     # copy a bundled plugin to ~/.recall/plugins
 recall plugin test my.lua sample   # show the records that a plugin makes from a file
 ```
 
-Bundled plugins: `obsidian`, `memory`, `sova-memory`, `skill`, and Lua versions of `pi`,
+Bundled plugins: `obsidian`, `memory`, `skill`, and Lua versions of `pi`,
 `claude`, `codex`, `cursor` and `cursor-agent`. A plugin with the same `id` as
 a built-in adapter replaces it. Use this to change a source without a new
 build. Tests check that the Lua versions of `pi`, `claude`, `codex` and

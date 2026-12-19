@@ -1686,7 +1686,7 @@ func (ix *Index) recent(opts SearchOpts) ([]Hit, error) {
 }
 
 // sourceClause selects a source and its family, the sources named
-// <anything>-<source>: source:memory also selects sova-memory, so
+// <anything>-<source>: source:memory also selects work-memory, so
 // `recall memory` covers every memory source. It takes the source twice.
 func sourceClause(col string) string {
 	return "(" + col + " = ? OR " + col + " LIKE '%-' || ?)"

@@ -12,14 +12,11 @@ recall find "import cycle proto" --limit 5   # ranked hits with session_id and m
 recall show cursor:94dc8775-…                # a hit's transcript
 recall last --repo .                          # latest session in this repo
 recall related <id>                           # neighbouring sessions on the same topic
-recall memory "deploy policy"                 # memory files and Sova's notes
-recall memory system:sova                     # an exact subject prints all its notes
+recall memory "deploy policy"                 # memory files
 recall skill github                           # an exact skill name prints the skill
 ```
 
 It is FTS, not semantic: query with concrete identifiers (errors, symbols, paths).
-
-Where Sova runs, `recall memory` also searches Sova's notes, one document per subject (`person:<id>`, `project:<slug>`, `system:<slug>`); a newer note `replaces` an id. `recall index --wait` first shows a note written in this session.
 
 ## Inside a big session: search, don't page
 

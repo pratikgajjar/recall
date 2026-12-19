@@ -11,7 +11,7 @@ import (
 	"testing"
 )
 
-// fakeMemory serves notes the way Sova's GET /memory does: the ones written
+// fakeMemory serves notes over HTTP: the ones written
 // after ?since, oldest write first, one JSON object per line.
 type fakeMemory struct {
 	mu    sync.Mutex
@@ -42,12 +42,12 @@ func (f *fakeMemory) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func sovaMemoryAdapter(t *testing.T, url string) *luaAdapter {
 	t.Helper()
-	man, err := readLuaManifest("plugins/sova-memory.lua")
+	man, err := readLuaManifest("testdata/http-notes.lua")
 	if err != nil {
 		t.Fatal(err)
 	}
 	man.url = url + "/memory?since={since}"
-	return &luaAdapter{path: "plugins/sova-memory.lua", man: man}
+	return &luaAdapter{path: "testdata/http-notes.lua", man: man}
 }
 
 // TestLuaHTTPSovaMemory: one document per subject with its notes in time
@@ -130,12 +130,12 @@ func TestCheckLocalURL(t *testing.T) {
 	}
 }
 
-// TestSourceFamily: source:memory also selects sova-memory, so `recall
+// TestSourceFamily: source:memory also selects work-memory, so `recall
 // memory` searches every memory source; other sources stay exact.
 func TestSourceFamily(t *testing.T) {
 	ix := newTestIndex(t)
 	ctx := context.Background()
-	for _, src := range []string{"memory", "sova-memory", "pi"} {
+	for _, src := range []string{"memory", "work-memory", "pi"} {
 		s := []Session{{SourceID: src + "-doc", Title: src + " doc", StartedAt: 1, MsgCount: 1}}
 		m := []Message{{SourceID: src + "-doc", Role: "memory", TS: 1, Text: "quokka fact from " + src}}
 		if err := ix.IngestBatch(ctx, src, s, m); err != nil {
@@ -150,7 +150,7 @@ func TestSourceFamily(t *testing.T) {
 	for _, h := range hits {
 		got[h.Source] = true
 	}
-	if !got["memory"] || !got["sova-memory"] || got["pi"] {
+	if !got["memory"] || !got["work-memory"] || got["pi"] {
 		t.Fatalf("source:memory selected %v", got)
 	}
 	hits, _ = ix.Search("quokka", SearchOpts{Source: "pi"})

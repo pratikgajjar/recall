@@ -66,7 +66,7 @@ FLAGS
   --limit N                        default 30
   --tag SELECTOR                   filter, repeatable (AND). A user tag, or a
                                    reserved facet: source:cursor|claude|codex|pi
-                                   (source:memory also selects sova-memory)
+                                   (source:memory also selects work-memory)
   --json                           machine-readable output (snake_case)
 
 EXAMPLES
