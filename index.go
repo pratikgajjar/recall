@@ -2257,6 +2257,34 @@ func (ix *Index) ForgetSession(id string) error {
 	return tx.Commit()
 }
 
+// ForgetSource removes every session of one source, for a source that was
+// uninstalled. Tags stay, as in ForgetSession.
+func (ix *Index) ForgetSource(source string) (int, error) {
+	rows, err := ix.db.Query(`SELECT id FROM sessions WHERE source = ?`, source)
+	if err != nil {
+		return 0, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	for _, id := range ids {
+		if err := ix.ForgetSession(id); err != nil {
+			return 0, err
+		}
+	}
+	return len(ids), nil
+}
+
 // PruneMissing removes sessions of one source that a completed full scan never
 // emitted — they exist in the index but no longer in the tool that wrote them.
 // Callers must only pass the result of a *clean, full* scan of an *available*

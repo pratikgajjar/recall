@@ -918,17 +918,19 @@ func readLuaManifest(path string) (luaManifest, error) {
 
 func runPlugin(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: recall plugin <list|install|test> ...")
+		return errors.New("usage: recall plugin <list|install|remove|test> ...")
 	}
 	switch args[0] {
 	case "list":
 		return runPluginList()
 	case "install":
 		return runPluginInstall(args[1:])
+	case "remove":
+		return runPluginRemove(args[1:])
 	case "test":
 		return runPluginTest(args[1:])
 	default:
-		return fmt.Errorf("unknown plugin subcommand %q (want: list, install, test)", args[0])
+		return fmt.Errorf("unknown plugin subcommand %q (want: list, install, remove, test)", args[0])
 	}
 }
 
@@ -1006,6 +1008,34 @@ func runPluginInstall(args []string) error {
 		}
 		fmt.Printf("installed %s → %s\n", name, dst)
 	}
+	return nil
+}
+
+// runPluginRemove uninstalls a plugin and forgets what it indexed: with the
+// plugin gone no scan proves its documents gone, so prune never would.
+func runPluginRemove(args []string) error {
+	if len(args) != 1 {
+		return errors.New("usage: recall plugin remove <name>")
+	}
+	home, _ := os.UserHomeDir()
+	path := filepath.Join(home, ".recall", "plugins", args[0]+".lua")
+	man, err := readLuaManifest(path)
+	if err != nil {
+		return fmt.Errorf("no installed plugin %q: %w", args[0], err)
+	}
+	ix, err := openIndexWriteOrFail()
+	if err != nil {
+		return err
+	}
+	defer ix.Close()
+	n, err := ix.ForgetSource(man.id)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil {
+		return err
+	}
+	fmt.Printf("removed %s; forgot %d indexed documents\n", man.id, n)
 	return nil
 }
 

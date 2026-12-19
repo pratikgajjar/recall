@@ -86,7 +86,7 @@ recall stats                       sessions, messages, tokens and cost
 recall index [--full] [--prune] [--wait] [--compact]
                                    update the index
 recall memory|skill [terms]        search memory or skill files; an exact title shows the file
-recall plugin list|install|test    manage Lua plugins
+recall plugin list|install|remove|test  manage Lua plugins
 recall skill install [DIR]         install or update the agent skill
 recall doctor                      show sources, index size and skill status
 ```
@@ -343,6 +343,7 @@ indexes the other sources.
 ```bash
 recall plugin list                 # show bundled and installed plugins
 recall plugin install obsidian     # copy a bundled plugin to ~/.recall/plugins
+recall plugin remove obsidian      # delete it and forget what it indexed
 recall plugin test my.lua sample   # show the records that a plugin makes from a file
 ```
 

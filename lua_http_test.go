@@ -158,3 +158,26 @@ func TestSourceFamily(t *testing.T) {
 		t.Fatalf("source:pi selected %+v", hits)
 	}
 }
+
+// TestForgetSource: removing a plugin forgets its documents and only its.
+func TestForgetSource(t *testing.T) {
+	ix := newTestIndex(t)
+	ctx := context.Background()
+	for _, src := range []string{"work-memory", "pi"} {
+		s := []Session{{SourceID: src + "-doc", Title: src + " doc", StartedAt: 1, MsgCount: 1}}
+		m := []Message{{SourceID: src + "-doc", Role: "memory", TS: 1, Text: "wombat fact from " + src}}
+		if err := ix.IngestBatch(ctx, src, s, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := ix.ForgetSource("work-memory"); err != nil || n != 1 {
+		t.Fatalf("ForgetSource = %d, %v; want 1", n, err)
+	}
+	hits, err := ix.Search("wombat", SearchOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 1 || hits[0].Source != "pi" {
+		t.Fatalf("after forgetting work-memory: %+v", hits)
+	}
+}
