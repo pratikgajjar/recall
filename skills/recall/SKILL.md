@@ -10,11 +10,10 @@ Read-only full-text search over your past Cursor, Claude Code, Codex and pi sess
 ```bash
 recall find "import cycle proto" --limit 5   # ranked hits with session_id and msg; --json to parse
 recall show cursor:94dc8775-…                # a hit's transcript
-recall last --repo .                          # latest session in this repo
-recall related <id>                           # neighbouring sessions on the same topic
 recall memory "deploy policy"                 # memory files
-recall skill github                           # an exact skill name prints the skill
 ```
+
+In a Pi shell, `find` leaves out the calling session; `--in .` searches it. A first word that is not a command is an error: write `recall find <query>`.
 
 It is FTS, not semantic: query with concrete identifiers (errors, symbols, paths).
 
@@ -30,13 +29,6 @@ recall find "connection pool timeout" --in cursor:94dc8775-… --context 10
 
 For a session you know nothing about: `--outline` (table of contents), `--range 305:315` (absolute indices), `--role user,assistant`, `--tool-chars 0` (unclipped tool output), `--max-chars 0` (no page cap). Output is bounded and always says how to get the rest (`Continue with range=…`, `next:`/`prev:` lines); a wide range like `0:500` still returns only its first page.
 
-## Tags and filters
+## Filters
 
-```bash
-recall tag . deploy-rca                  # current Pi session (needs PI_SESSION_ID; never guesses)
-recall tag cursor:94dc8775-… deploy-rca # another session
-recall tag                                # all tags and counts; -d <id> <tag> removes, -l [id] lists
-recall sessions --tag deploy-rca          # filter; repeat --tag to AND; --tag source:cursor filters by source
-```
-
-Tags survive `recall index --full`, which is only for a corrupt index. Other filters: `--repo PATH` (`.` = cwd), `--after 7d`, `--before WHEN` (a duration, an epoch-ms `at_ms`, or `YYYY-MM-DD`), `--limit N`, `--json`.
+`--repo PATH` (`.` = cwd), `--after 7d`, `--before WHEN` (a duration, an epoch-ms `at_ms`, or `YYYY-MM-DD`), `--tag source:cursor`, `--limit N`, `--json`. `recall index --full` is only for a corrupt index.

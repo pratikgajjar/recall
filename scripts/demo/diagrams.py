@@ -186,7 +186,7 @@ def plugins() -> str:
 
     parts.append(f'<text x="24" y="342" fill="{DIM}" font-family="{SANS}" font-size="12.5">recall does all of the I/O: it walks files, reads only new lines, and stores the checkpoint.</text>')
     parts.append(f'<text x="24" y="362" fill="{DIM}" font-family="{SANS}" font-size="12.5">The built-in Go adapters for pi, Claude Code, Codex and Cursor make the same contract. '
-                 f'recall memory and recall skill are Lua plugins.</text>')
+                 f'recall memory is a Lua plugin.</text>')
     parts.append(caption("1. recall reads the bytes and keeps the checkpoint", 0, .42, 412))
     parts.append(caption("2. the plugin changes the bytes into sessions and messages", .42, .62, 412))
     parts.append(caption("3. every source gets the same BM25 index and the same commands", .62, 1, 412))

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -78,7 +79,10 @@ func installedSkills() []skillState {
 // previous text. `recall doctor` catches that, which is how it was found.
 func runSkill(args []string) error {
 	if len(args) == 0 || args[0] != "install" {
-		return runSourceAlias("skill", args)
+		// `recall skill <name>` searched a skill catalog that pi-config mirrored
+		// into ~/.cache. It took 1.5 s at p50 and timed out 41 times in 11 days,
+		// and served copies from deleted worktrees. A skill is a file: read it.
+		return errors.New("`skill` takes only `install`. To load an agent skill, read its <dir>/<name>/SKILL.md")
 	}
 	body := skillContent()
 	targets := []string{}
