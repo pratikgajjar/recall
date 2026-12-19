@@ -106,6 +106,25 @@ func commandShaped(arg string) bool {
 	return true
 }
 
+// readVerbs are the words agents try before `show`: 55 of 62 one-word misses
+// in real sessions were `read` or `transcript`.
+var readVerbs = map[string]bool{"read": true, "transcript": true, "session": true, "cat": true, "view": true}
+
+// showHint returns the `recall show` line for a first argument that asks to
+// read a session: a read verb, or a built-in source's session id (pi:019e…).
+func showHint(cmd string, args []string) string {
+	if readVerbs[cmd] {
+		if len(args) == 0 {
+			return "recall show <session-id>"
+		}
+		return "recall show " + strings.Join(args, " ")
+	}
+	if src, rest, ok := strings.Cut(cmd, ":"); ok && rest != "" && builtinSources[src] && !strings.ContainsAny(cmd, " \t") {
+		return "recall show " + strings.Join(append([]string{cmd}, args...), " ")
+	}
+	return ""
+}
+
 func main() {
 	if len(os.Args) < 2 {
 		usage()
@@ -170,6 +189,10 @@ func main() {
 	default:
 		if hint, ok := removedCommands[cmd]; ok {
 			fmt.Fprintf(os.Stderr, "recall: `%s` was removed in v0.13.0. Use: %s\n", cmd, hint)
+			os.Exit(2)
+		}
+		if hint := showHint(cmd, args); hint != "" {
+			fmt.Fprintf(os.Stderr, "recall: unknown command %q. To read a session: %s\n", cmd, hint)
 			os.Exit(2)
 		}
 		if commandShaped(cmd) {

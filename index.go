@@ -1387,6 +1387,12 @@ func (ix *Index) searchMatch(ftsQuery string, opts SearchOpts) ([]Hit, error) {
 		where = append(where, clause)
 		args = append(args, tagArgs...)
 	}
+	// Leave out the caller in SQL, before LIMIT: dropping its rows after the
+	// scan underfilled the page, and emptied it when the caller held them all.
+	if opts.ExcludeSession != "" {
+		where = append(where, "s.id != ?")
+		args = append(args, opts.ExcludeSession)
+	}
 
 	// Time bounds apply to when a message was said, not when its session
 	// began: a pane lives for days, and --since 2d used to hide most of today.

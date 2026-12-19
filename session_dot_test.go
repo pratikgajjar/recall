@@ -128,3 +128,24 @@ func TestCommandShaped(t *testing.T) {
 		}
 	}
 }
+
+// TestShowHint: read verbs and bare session ids point at `recall show`;
+// other words do not.
+func TestShowHint(t *testing.T) {
+	for _, c := range []struct {
+		cmd  string
+		args []string
+		want string
+	}{
+		{"read", []string{"pi:019e"}, "recall show pi:019e"},
+		{"transcript", nil, "recall show <session-id>"},
+		{"pi:019e-aa", []string{"--range", "1:5"}, "recall show pi:019e-aa --range 1:5"},
+		{"source:pi", nil, ""},
+		{"error:timeout", nil, ""},
+		{"deploy", nil, ""},
+	} {
+		if got := showHint(c.cmd, c.args); got != c.want {
+			t.Errorf("showHint(%q, %q) = %q, want %q", c.cmd, c.args, got, c.want)
+		}
+	}
+}
