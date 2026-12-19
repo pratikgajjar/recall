@@ -1011,17 +1011,56 @@ func runPluginInstall(args []string) error {
 	return nil
 }
 
+// builtinSources are the Go adapters' ids. A plugin with one of these ids
+// overrides the built-in, which takes the source back once the plugin goes.
+var builtinSources = map[string]bool{"cursor": true, "claude": true, "codex": true, "pi": true, "cursor-agent": true}
+
 // runPluginRemove uninstalls a plugin and forgets what it indexed: with the
-// plugin gone no scan proves its documents gone, so prune never would.
+// plugin gone no scan proves its documents gone, so prune never would. It
+// keeps the documents when another adapter still owns the source: a built-in
+// the plugin overrode, or another installed plugin with the same id.
 func runPluginRemove(args []string) error {
 	if len(args) != 1 {
 		return errors.New("usage: recall plugin remove <name>")
 	}
+	name := args[0]
+	if name == "" || name != filepath.Base(name) || strings.HasPrefix(name, ".") || strings.ContainsAny(name, `/\`) {
+		return fmt.Errorf("plugin name %q must be a bare file stem from `recall plugin list`", name)
+	}
 	home, _ := os.UserHomeDir()
-	path := filepath.Join(home, ".recall", "plugins", args[0]+".lua")
+	dir := filepath.Join(home, ".recall", "plugins")
+	path := filepath.Join(dir, name+".lua")
 	man, err := readLuaManifest(path)
 	if err != nil {
-		return fmt.Errorf("no installed plugin %q: %w", args[0], err)
+		return fmt.Errorf("no installed plugin %q: %w", name, err)
+	}
+	owner := ""
+	if builtinSources[man.id] {
+		owner = "the built-in " + man.id + " adapter"
+	} else if others, _ := filepath.Glob(filepath.Join(dir, "*.lua")); len(others) > 0 {
+		for _, other := range others {
+			if other == path {
+				continue
+			}
+			if m, err := readLuaManifest(other); err == nil && m.id == man.id {
+				owner = "plugin " + filepath.Base(other)
+				break
+			}
+		}
+	}
+	// The writer lock keeps an index run from scanning the plugin between the
+	// forget and the file's removal, which would add its documents back.
+	unlock, err := lockIndexWriter(context.Background(), defaultIndexPath(), true)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if owner != "" {
+		if err := os.Remove(path); err != nil {
+			return err
+		}
+		fmt.Printf("removed %s; kept its indexed documents: %s still indexes source %q\n", filepath.Base(path), owner, man.id)
+		return nil
 	}
 	ix, err := openIndexWriteOrFail()
 	if err != nil {

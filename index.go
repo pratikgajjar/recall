@@ -2257,10 +2257,17 @@ func (ix *Index) ForgetSession(id string) error {
 	return tx.Commit()
 }
 
-// ForgetSource removes every session of one source, for a source that was
-// uninstalled. Tags stay, as in ForgetSession.
+// ForgetSource removes every session of one source and its checkpoint, in one
+// transaction: a reinstalled plugin then scans from the start instead of
+// treating unchanged files as already indexed. Tags stay: they are user data.
 func (ix *Index) ForgetSource(source string) (int, error) {
-	rows, err := ix.db.Query(`SELECT id FROM sessions WHERE source = ?`, source)
+	ctx := context.Background()
+	tx, err := ix.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM sessions WHERE source = ?`, source)
 	if err != nil {
 		return 0, err
 	}
@@ -2277,12 +2284,31 @@ func (ix *Index) ForgetSource(source string) (int, error) {
 	if err := rows.Err(); err != nil {
 		return 0, err
 	}
+	dropper, err := prepareFTSDropper(ctx, tx)
+	if err != nil {
+		return 0, err
+	}
+	defer dropper.Close()
 	for _, id := range ids {
-		if err := ix.ForgetSession(id); err != nil {
+		if err := dropper.drop(id); err != nil {
 			return 0, err
 		}
+		for _, q := range []string{
+			`DELETE FROM sessions_fts WHERE session_pk = ?`,
+			`DELETE FROM sessions WHERE id = ?`,
+		} {
+			if _, err := tx.ExecContext(ctx, q, id); err != nil {
+				return 0, err
+			}
+		}
 	}
-	return len(ids), nil
+	if err := addStale(ctx, tx, dropper.deleted); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM meta WHERE k = ?`, "ckpt:"+source); err != nil {
+		return 0, err
+	}
+	return len(ids), tx.Commit()
 }
 
 // PruneMissing removes sessions of one source that a completed full scan never
