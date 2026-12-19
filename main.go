@@ -41,51 +41,88 @@ func usage() {
 	fmt.Fprintf(os.Stderr, `recall %s — your AI chat history, searchable across Cursor, Claude Code, Codex, pi.
 
 USAGE
-  recall <query> [flags]           search; prints ranked hits (alias: 'find')
-  recall last [flags]              full transcript of the most recent matching session
-  recall show <session-id>         full transcript of one session (re-read from source)
-  recall sessions [flags]          list sessions, no body
-  recall related <session-id>      sessions covering the same topic as this one
-  recall tag                       list all tags + counts (git-tag style)
-  recall tag <session-id|.> <tag>… attach durable tags (. = current Pi session)
-  recall tag -d <session-id> <tag>…  remove tags
-  recall tag -l [session-id]       list all tags, or one session's tags
+  recall find <query> [flags]      ranked hits; in a Pi shell, the calling session is left out
+  recall show <session-id>         one session's transcript (re-read from source)
+  recall memory [terms]            find in memory; an exact title prints the document
   recall open <session-id>         reopen in the source tool (cursor://, claude --resume, …)
-  recall stats [flags]             session/message counts by source/project
+  recall stats [flags]             session/message/token counts by source/project
   recall index [--full] [--wait] [--compact]
                                    (re)build the local index from all sources;
                                    exits at once if another index run holds it
   recall doctor                    health check
-  recall memory|skill [terms]      find in that source; an exact title prints the document
-  recall skill install             refresh installed agent skill copies + source detection
+  recall plugin list|install|remove|test  bundled source plugins
+  recall skill install             refresh installed copies of recall's agent skill
   recall version
 
-FLAGS
-  --repo PATH                      restrict to a specific project folder
-  --since DURATION                 e.g. 24h, 7d
+FIND FLAGS
+  --repo PATH                      restrict to a project folder (. = this repo)
+  --since DURATION                 e.g. 24h, 7d (alias of --after; --before pages back)
   --limit N                        default 30
-  --tag SELECTOR                   filter, repeatable (AND). A user tag, or a
-                                   reserved facet: source:cursor|claude|codex|pi
-                                   (source:memory also selects work-memory)
+  --tag source:NAME                one source: cursor|claude|codex|pi|memory
+  --in ID                          search inside one session (. = this Pi session)
+  --context N                      print N messages around each hit
   --json                           machine-readable output (snake_case)
 
+SHOW FLAGS
+  --range FROM:TO                  message window, e.g. 305:315, -50:
+  --outline                        table of contents
+  --role user,assistant            drop tool output
+
 EXAMPLES
-  recall "remote chat"                                # all sources, all repos
-  recall "remote chat" --repo ~/code/acme-api  # one project
-  recall "remote chat" --tag source:pi --since 30d    # one tool, recent
-  recall last --repo .                                # most recent here, full
-  recall related cursor:bc9f2a9b-…                    # neighbour topics
-  recall stats --since 7d                             # what did I work on this week?
-  recall tag . deploy-rca                              # tag this Pi session
-  recall tag pi:019ed75b-… deploy-rca                 # tag another session
-  recall sessions --tag deploy-rca                    # find tagged sessions
-  recall sessions --tag source:cursor --tag deploy-rca  # facet + tag, AND
+  recall find "remote chat"                            # all sources, all repos
+  recall find "remote chat" --repo ~/code/acme-api     # one project
+  recall find "remote chat" --tag source:pi --since 30d
+  recall show pi:019ed75b-… --range 120:140
 
 DATA
-  index    ~/.recall/index.sqlite   (disposable — rebuild any time; tags persist)
+  index    ~/.recall/index.sqlite   (disposable — rebuild any time)
   sources  Cursor SQLite KV, Claude/Codex/pi JSONL files
            (read-only — recall never mutates source data)
 `, recallVersion())
+}
+
+// removedCommands were cut in v0.13.0: across 4,404 agent calls in 11 days
+// they ran under 30 times, and find and show cover what they did.
+var removedCommands = map[string]string{
+	"last":     "recall find <query> --repo . --limit 1, then recall show <id>",
+	"sessions": "recall find <query> --repo PATH --since 7d",
+	"related":  "recall find with the session's own key terms",
+	"tag":      "recall find; tags can no longer be written",
+}
+
+// commandShaped reports whether a first argument reads as a subcommand: one
+// bare word. `recall read` and `recall task help` used to run as searches and
+// print ranked noise; a typo now fails loudly. A query with spaces or one
+// that starts with a flag still searches.
+func commandShaped(arg string) bool {
+	if arg == "" || strings.HasPrefix(arg, "-") {
+		return false
+	}
+	for _, r := range arg {
+		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+// readVerbs are the words agents try before `show`: 55 of 62 one-word misses
+// in real sessions were `read` or `transcript`.
+var readVerbs = map[string]bool{"read": true, "transcript": true, "session": true, "cat": true, "view": true}
+
+// showHint returns the `recall show` line for a first argument that asks to
+// read a session: a read verb, or a built-in source's session id (pi:019e…).
+func showHint(cmd string, args []string) string {
+	if readVerbs[cmd] {
+		if len(args) == 0 {
+			return "recall show <session-id>"
+		}
+		return "recall show " + strings.Join(args, " ")
+	}
+	if src, rest, ok := strings.Cut(cmd, ":"); ok && rest != "" && builtinSources[src] && !strings.ContainsAny(cmd, " \t") {
+		return "recall show " + strings.Join(append([]string{cmd}, args...), " ")
+	}
+	return ""
 }
 
 func main() {
@@ -121,16 +158,8 @@ func main() {
 		if err := runFind(args); err != nil {
 			fatal(err)
 		}
-	case "last":
-		if err := runLast(args); err != nil {
-			fatal(err)
-		}
 	case "show":
 		if err := runShow(args); err != nil {
-			fatal(err)
-		}
-	case "sessions":
-		if err := runSessions(args); err != nil {
 			fatal(err)
 		}
 	case "open":
@@ -139,10 +168,6 @@ func main() {
 		}
 	case "stats":
 		if err := runStats(args); err != nil {
-			fatal(err)
-		}
-	case "related":
-		if err := runRelated(args); err != nil {
 			fatal(err)
 		}
 	case "mcp":
@@ -157,16 +182,23 @@ func main() {
 		fmt.Fprintln(os.Stderr, "  Remove the recall entry from your MCP config.")
 		fmt.Fprintln(os.Stderr, "  Searching for the word: recall find mcp")
 		os.Exit(2)
-	case "tag":
-		if err := runTag(args); err != nil {
-			fatal(err)
-		}
 	case "plugin":
 		if err := runPlugin(args); err != nil {
 			fatal(err)
 		}
 	default:
-
+		if hint, ok := removedCommands[cmd]; ok {
+			fmt.Fprintf(os.Stderr, "recall: `%s` was removed in v0.13.0. Use: %s\n", cmd, hint)
+			os.Exit(2)
+		}
+		if hint := showHint(cmd, args); hint != "" {
+			fmt.Fprintf(os.Stderr, "recall: unknown command %q. To read a session: %s\n", cmd, hint)
+			os.Exit(2)
+		}
+		if commandShaped(cmd) {
+			fmt.Fprintf(os.Stderr, "recall: unknown command %q. To search for it: recall find %s\n", cmd, strings.Join(os.Args[1:], " "))
+			os.Exit(2)
+		}
 		if err := runFind(os.Args[1:]); err != nil {
 			fatal(err)
 		}
@@ -259,7 +291,7 @@ func (cf *commonFlags) register(fs *flag.FlagSet) {
 	fs.StringVar(&cf.before, "before", "", "only messages said before this (for paging back through history)")
 	fs.IntVar(&cf.limit, "limit", 30, "max results")
 	fs.BoolVar(&cf.json, "json", false, "machine-readable output")
-	fs.Var(&cf.tags, "tag", "filter selector, repeatable (AND): a user tag, or a\n\treserved facet like source:cursor")
+	fs.Var(&cf.tags, "tag", "filter selector, repeatable (AND): source:cursor|claude|codex|pi|memory,\n\tor a tag written before v0.13.0")
 }
 
 // reservedFacets maps a selector prefix (before ':') to the sessions column it
@@ -284,17 +316,6 @@ func parseSelectors(tokens []string) (tags []string, source string) {
 		tags = append(tags, t)
 	}
 	return
-}
-
-// reservedFacetError rejects authoring a reserved facet as a tag. Returns "" if
-// the token is a legal user tag.
-func reservedFacetError(token string) string {
-	if k, _, ok := strings.Cut(token, ":"); ok {
-		if facet := reservedFacets[strings.ToLower(strings.TrimSpace(k))]; facet != "" {
-			return fmt.Sprintf("%q is a reserved facet (derived from the session, not a tag); filter with `--tag %s` instead", token, token)
-		}
-	}
-	return ""
 }
 
 func splitFlagsAndArgs(in []string, boolFlags map[string]bool) (flags, positional []string) {
@@ -433,128 +454,6 @@ func openIndexOrFail() (*Index, error) {
 		return nil, errors.New("no index yet — run `recall index` first")
 	}
 	return openIndexRead(path)
-}
-
-// openIndexWriteOrFail opens the index for writing (tags). Unlike search, which
-// uses a read-only handle, tagging mutates session_tags.
-func openIndexWriteOrFail() (*Index, error) {
-	path := defaultIndexPath()
-	if _, err := os.Stat(path); err != nil {
-		return nil, errors.New("no index yet — run `recall index` first")
-	}
-	return openIndex(path)
-}
-
-// runTag: recall tag <session-id> <tag>...
-// runTag follows the `git tag` model — one verb, mode by flag:
-//
-//	recall tag                      list all tags + counts (like bare `git tag`)
-//	recall tag -l [session-id]      list all, or one session's tags
-//	recall tag <session-id> <tag>…  attach tags
-//	recall tag -d <session-id> <tag>…  remove tags
-func runTag(args []string) error {
-	flagArgs, pos := splitFlagsAndArgs(args, map[string]bool{"d": true, "l": true, "json": true})
-	fs := flag.NewFlagSet("tag", flag.ExitOnError)
-	del := fs.Bool("d", false, "delete the given tags from the session")
-	list := fs.Bool("l", false, "list tags (all, or for one session)")
-	asJSON := fs.Bool("json", false, "machine-readable output")
-	if err := fs.Parse(flagArgs); err != nil {
-		return err
-	}
-
-	// List mode: explicit -l, or no positionals at all (bare `recall tag`), or a
-	// lone session id with no tags to add.
-	if *list || len(pos) == 0 || (!*del && len(pos) == 1) {
-		return listTags(pos, *asJSON)
-	}
-
-	if len(pos) < 2 {
-		return errors.New("usage: recall tag <session-id> <tag>...  (or -d to remove, -l to list)")
-	}
-	id, tags := pos[0], pos[1:]
-	for _, t := range tags {
-		if msg := reservedFacetError(t); msg != "" {
-			return errors.New(msg)
-		}
-	}
-	ix, err := openIndexWriteOrFail()
-	if err != nil {
-		return err
-	}
-	defer ix.Close()
-	id, err = resolveSessionID(ix, id)
-	if err != nil {
-		return err
-	}
-
-	if *del {
-		removed, err := ix.RemoveTags(id, tags)
-		if err != nil {
-			return err
-		}
-		cur, err := ix.SessionTags(id)
-		if err != nil {
-			return err
-		}
-		fmt.Printf("untagged %s (-%d) → %s\n", id, removed, strings.Join(cur, " "))
-		return nil
-	}
-
-	added, err := ix.AddTags(id, tags)
-	if err != nil {
-		return err
-	}
-	cur, err := ix.SessionTags(id)
-	if err != nil {
-		return err
-	}
-	fmt.Printf("tagged %s (+%d) → %s\n", id, added, strings.Join(cur, " "))
-	return nil
-}
-
-// listTags backs `recall tag -l`: all tags with counts, or one session's tags.
-func listTags(pos []string, asJSON bool) error {
-	ix, err := openIndexOrFail()
-	if err != nil {
-		return err
-	}
-	defer ix.Close()
-
-	if len(pos) > 0 {
-		id, err := resolveSessionID(ix, pos[0])
-		if err != nil {
-			return err
-		}
-		tags, err := ix.SessionTags(id)
-		if err != nil {
-			return err
-		}
-		if asJSON {
-			return JSONNewEncoder(os.Stdout).Encode(tags)
-		}
-		if len(tags) == 0 {
-			fmt.Println("no tags")
-			return nil
-		}
-		fmt.Println(strings.Join(tags, " "))
-		return nil
-	}
-
-	all, err := ix.AllTags()
-	if err != nil {
-		return err
-	}
-	if asJSON {
-		return JSONNewEncoder(os.Stdout).Encode(all)
-	}
-	if len(all) == 0 {
-		fmt.Println("no tags yet — tag a session with `recall tag <session-id> <tag>`")
-		return nil
-	}
-	for _, tc := range all {
-		fmt.Printf("%4d  %s\n", tc.Count, tc.Tag)
-	}
-	return nil
 }
 
 // compactBudget bounds the compaction one background `recall index` does. It
@@ -857,16 +756,25 @@ func humanSize(n int64) string {
 	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTP"[exp])
 }
 
+// openIndexWriteOrFail opens the index for writing, for `plugin remove`.
+// Search uses a read-only handle.
+func openIndexWriteOrFail() (*Index, error) {
+	path := defaultIndexPath()
+	if _, err := os.Stat(path); err != nil {
+		return nil, errors.New("no index yet — run `recall index` first")
+	}
+	return openIndex(path)
+}
+
 // resolveSessionID resolves "." to the calling Pi session, not the newest
-// session in the cwd (which can belong to a different agent). Never guess a
-// target for a write such as `recall tag .`: guessing can tag the wrong chat.
+// session in the cwd (which can belong to a different agent).
 func resolveSessionID(ix *Index, id string) (string, error) {
 	if id != "." {
 		return id, nil
 	}
 	piID := os.Getenv("PI_SESSION_ID")
 	if piID == "" {
-		return "", errors.New("`.` needs PI_SESSION_ID from a Pi shell tool; pass an explicit session ID (find it with `recall sessions`) outside Pi")
+		return "", errors.New("`.` needs PI_SESSION_ID from a Pi shell tool; pass an explicit session ID (find it with `recall find`) outside Pi")
 	}
 	id = "pi:" + piID
 	if _, err := ix.LookupSession(id); err != nil {
@@ -901,6 +809,13 @@ func runFind(args []string) error {
 	opts.SessionID, err = resolveSessionID(ix, opts.SessionID)
 	if err != nil {
 		return err
+	}
+	// The caller's own transcript holds the words it just typed, so it was the
+	// top hit for 159 of 1,261 agent searches (12.6%). Search it with --in .
+	if opts.SessionID == "" {
+		if self := os.Getenv("PI_SESSION_ID"); self != "" {
+			opts.ExcludeSession = "pi:" + self
+		}
 	}
 	hits, err := ix.Search(query, opts)
 	if err != nil {
@@ -1101,41 +1016,6 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n-1] + "…"
-}
-
-func runLast(args []string) error {
-	fs := flag.NewFlagSet("last", flag.ExitOnError)
-	var cf commonFlags
-	cf.register(fs)
-	rng := fs.String("range", "", "Python-style slice FROM:TO")
-	outline := fs.Bool("outline", false, "one line per message")
-	roles := fs.String("role", "", "comma-separated roles to keep: user,assistant,tool")
-	toolChars := fs.Int("tool-chars", defaultToolChars, "cap tool-result bodies at N chars (0 = uncapped)")
-	maxChars := fs.Int("max-chars", defaultMaxChars, "cap total transcript output, paging the rest (0 = uncapped)")
-	flagArgs, _ := splitFlagsAndArgs(args, sharedBoolFlags)
-	if err := fs.Parse(flagArgs); err != nil {
-		return err
-	}
-	opts, _ := cf.toSearchOpts()
-	opts.Limit = 1
-	if opts.Project == "" {
-		if cwd, err := os.Getwd(); err == nil {
-			opts.Project = resolveRepo(cwd)
-		}
-	}
-	ix, err := openIndexOrFail()
-	if err != nil {
-		return err
-	}
-	defer ix.Close()
-	hits, err := ix.Search("", opts)
-	if err != nil {
-		return err
-	}
-	if len(hits) == 0 {
-		return fmt.Errorf("no sessions found for %s", opts.Project)
-	}
-	return printTranscript(context.Background(), ix, hits[0].SessionID, cf.json, transcriptOpts{Range: *rng, Outline: *outline, Roles: *roles, ToolChars: *toolChars, MaxChars: *maxChars})
 }
 
 func runShow(args []string) error {
@@ -1473,82 +1353,6 @@ func fmtCost(usd float64) string {
 		return fmt.Sprintf("%.0f\u00a2", usd*100)
 	}
 	return fmt.Sprintf("$%.2f", usd)
-}
-
-func runRelated(args []string) error {
-	fs := flag.NewFlagSet("related", flag.ExitOnError)
-	var cf commonFlags
-	cf.register(fs)
-	flagArgs, posArgs := splitFlagsAndArgs(args, sharedBoolFlags)
-	if err := fs.Parse(flagArgs); err != nil {
-		return err
-	}
-	if len(posArgs) == 0 {
-		return errors.New("usage: recall related <session-id>")
-	}
-	id := posArgs[0]
-	limit := 10
-	if cf.limit > 0 {
-		limit = cf.limit
-	}
-	ix, err := openIndexOrFail()
-	if err != nil {
-		return err
-	}
-	defer ix.Close()
-	hits, err := ix.Related(id, limit)
-	if err != nil {
-		return err
-	}
-	if cf.json {
-		return JSONNewEncoder(os.Stdout).Encode(hits)
-	}
-	if len(hits) == 0 {
-		fmt.Fprintln(os.Stdout, "no related sessions found")
-		return nil
-	}
-	printHits(os.Stdout, hits)
-	return nil
-}
-
-func runSessions(args []string) error {
-	fs := flag.NewFlagSet("sessions", flag.ExitOnError)
-	var cf commonFlags
-	cf.register(fs)
-	flagArgs, _ := splitFlagsAndArgs(args, sharedBoolFlags)
-	if err := fs.Parse(flagArgs); err != nil {
-		return err
-	}
-	opts, err := cf.toSearchOpts()
-	if err != nil {
-		return err
-	}
-
-	if cf.repo == "" && cf.since == "" && opts.Source == "" && len(opts.Tags) == 0 {
-		if cwd, err := os.Getwd(); err == nil {
-			opts.Project = resolveRepo(cwd)
-		}
-	}
-	ix, err := openIndexOrFail()
-	if err != nil {
-		return err
-	}
-	defer ix.Close()
-	hits, err := ix.Search("", opts)
-	if err != nil {
-		return err
-	}
-	if cf.json {
-		return JSONNewEncoder(os.Stdout).Encode(hits)
-	}
-	for _, h := range hits {
-		when := time.UnixMilli(h.when()).Format("2006-01-02 15:04") // when it was said
-		fmt.Printf("%s  %-6s  %-30s  %s\n",
-			when, h.Source, truncate(shortProject(h.Project), 30), truncate(h.Title, 60))
-		fmt.Printf("  id=%s\n", h.SessionID)
-	}
-	printPager(os.Stdout, "sessions", "", cf, hits)
-	return nil
 }
 
 // runSourceAlias backs `recall memory` and `recall skill`: find within one

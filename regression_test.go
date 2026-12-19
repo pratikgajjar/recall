@@ -75,42 +75,6 @@ func TestReturningSessionIgnoresOrphanRange(t *testing.T) {
 	}
 }
 
-// Related joined messages_fts on its UNINDEXED session_pk (a full-table scan,
-// 9s on a real index) and scanned NULL text into a string for a session with
-// no messages.
-func TestRelatedOnSessionWithoutMessages(t *testing.T) {
-	ix := newTestIndex(t)
-	if err := ix.IngestBatch(context.Background(), "pi",
-		[]Session{{Source: "pi", SourceID: "e", Title: "empty session title words"}}, nil); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ix.Related("pi:e", 5); err != nil {
-		t.Fatalf("Related on empty session: %v", err)
-	}
-}
-
-func TestRelatedReadsOpeningMessages(t *testing.T) {
-	ix := newTestIndex(t)
-	ctx := context.Background()
-	seed := func(sid, title, text string) {
-		t.Helper()
-		if err := ix.IngestBatch(ctx, "pi",
-			[]Session{{Source: "pi", SourceID: sid, Title: title, MsgCount: 1}},
-			[]Message{{SourceID: sid, Idx: 0, Role: "user", Text: text}}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	seed("a", "kafka consumer lag", "kafka consumer rebalancing storms")
-	seed("b", "unrelated", "kafka consumer rebalancing storms again")
-	hits, err := ix.Related("pi:a", 5)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(hits) != 1 || hits[0].SessionID != "pi:b" {
-		t.Fatalf("related = %+v, want pi:b", hits)
-	}
-}
-
 // Search hits carry a message index that `show` resolves by re-reading the
 // source. Cursor's Fetch appended header-less bubbles in map order, so the
 // index pointed at a different message on every call.
@@ -349,36 +313,6 @@ func TestIndexWriterLockBackgroundDoesNotWait(t *testing.T) {
 		t.Fatalf("after release: %v", err)
 	}
 	r()
-}
-
-// A session always matches all of its own top terms, so Search's any-term
-// fallback never ran for Related, and a session whose terms co-occur nowhere
-// else returned nothing. All-terms hits must still come first.
-func TestRelatedFillsFromAnyTerm(t *testing.T) {
-	ix := newTestIndex(t)
-	ctx := context.Background()
-	seed := func(sid, title, text string) {
-		t.Helper()
-		if err := ix.IngestBatch(ctx, "pi",
-			[]Session{{Source: "pi", SourceID: sid, Title: title, MsgCount: 1}},
-			[]Message{{SourceID: sid, Idx: 0, Role: "user", Text: text}}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	seed("src", "kafka rebalance", "kafka rebalance storms during deploys")
-	seed("all", "x", "kafka rebalance storms during deploys again")
-	seed("some", "y", "kafka partitions only")
-	hits, err := ix.Related("pi:src", 5)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var ids []string
-	for _, h := range hits {
-		ids = append(ids, h.SessionID)
-	}
-	if len(ids) != 2 || ids[0] != "pi:all" || ids[1] != "pi:some" {
-		t.Fatalf("related = %v, want [pi:all pi:some]", ids)
-	}
 }
 
 // --context on a title match printed only the snippet, so the best hit came

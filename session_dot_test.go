@@ -33,25 +33,11 @@ func TestSessionDotUsesPiIdentityNotNewestInCWD(t *testing.T) {
 	}
 	ix.Close()
 
-	if err := runTag([]string{".", "deploy-rca"}); err != nil {
-		t.Fatal(err)
-	}
 	ix, err = openIndexRead(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer ix.Close()
-	mine, err := ix.SessionTags("pi:mine")
-	if err != nil {
-		t.Fatal(err)
-	}
-	other, err := ix.SessionTags("pi:other")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(mine) != 1 || mine[0] != "deploy-rca" || len(other) != 0 {
-		t.Fatalf("tag . selected wrong session: mine=%v other=%v", mine, other)
-	}
 	id, err := resolveSessionID(ix, ".")
 	if err != nil || id != "pi:mine" {
 		t.Fatalf("resolve . = %q, %v", id, err)
@@ -59,16 +45,6 @@ func TestSessionDotUsesPiIdentityNotNewestInCWD(t *testing.T) {
 	hits, err := ix.Search("distinctive", SearchOpts{SessionID: id})
 	if err != nil || len(hits) != 1 || hits[0].SessionID != "pi:mine" {
 		t.Fatalf("--in . scoped to wrong session: hits=%+v err=%v", hits, err)
-	}
-	if err := listTags([]string{"."}, false); err != nil {
-		t.Fatal(err)
-	}
-	if err := runTag([]string{"-d", ".", "deploy-rca"}); err != nil {
-		t.Fatal(err)
-	}
-	mine, err = ix.SessionTags("pi:mine")
-	if err != nil || len(mine) != 0 {
-		t.Fatalf("tag -d . did not remove tag from current session: %v, %v", mine, err)
 	}
 	if explicit, err := resolveSessionID(ix, "pi:other"); err != nil || explicit != "pi:other" {
 		t.Fatalf("explicit id changed: %q, %v", explicit, err)
@@ -88,13 +64,10 @@ func TestSessionDotFailsClosed(t *testing.T) {
 	ix.Close()
 
 	t.Setenv("PI_SESSION_ID", "")
-	if err := runTag([]string{".", "wrong-target"}); err == nil || !strings.Contains(err.Error(), "PI_SESSION_ID") {
+	if err := runFind([]string{"hello", "--in", "."}); err == nil || !strings.Contains(err.Error(), "PI_SESSION_ID") {
 		t.Fatalf("missing identity must fail clearly, got %v", err)
 	}
 	t.Setenv("PI_SESSION_ID", "not-indexed")
-	if err := runTag([]string{".", "wrong-target"}); err == nil || !strings.Contains(err.Error(), "recall index") {
-		t.Fatalf("unindexed identity must fail with index instruction, got %v", err)
-	}
 	if err := runFind([]string{"hello", "--in", "."}); err == nil || !strings.Contains(err.Error(), "recall index") {
 		t.Fatalf("find --in . must reject unindexed identity, got %v", err)
 	}
@@ -103,11 +76,76 @@ func TestSessionDotFailsClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ix.Close()
-	tags, err := ix.SessionTags("pi:other")
-	if err != nil || len(tags) != 0 {
-		t.Fatalf("another session was tagged: %v, %v", tags, err)
-	}
 	if _, err := resolveSessionID(ix, "pi:other"); err != nil {
 		t.Fatalf("explicit ID should work outside Pi: %v", err)
+	}
+}
+
+// find leaves out the calling Pi session: its own transcript holds the words
+// it just typed and was the top hit for 12.6% of agent searches.
+func TestFindExcludesCallingSession(t *testing.T) {
+	ix := newTestIndex(t)
+	sessions := []Session{
+		{Source: "pi", SourceID: "mine", Project: "/w", StartedAt: 2000},
+		{Source: "pi", SourceID: "other", Project: "/w", StartedAt: 1000},
+	}
+	msgs := []Message{
+		{SourceID: "mine", Role: "user", Text: "zebra migration plan zebra zebra"},
+		{SourceID: "other", Role: "user", Text: "zebra migration plan"},
+	}
+	if err := ix.IngestBatch(context.Background(), "pi", sessions, msgs); err != nil {
+		t.Fatal(err)
+	}
+	for _, opts := range []SearchOpts{
+		{ExcludeSession: "pi:mine"},                // pooled path
+		{ExcludeSession: "pi:mine", Project: "/w"}, // filtered path
+	} {
+		hits, err := ix.Search("zebra migration", opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(hits) != 1 || hits[0].SessionID != "pi:other" {
+			t.Fatalf("opts %+v: hits = %+v, want only pi:other", opts, hits)
+		}
+	}
+	hits, err := ix.Search("", SearchOpts{ExcludeSession: "pi:mine"})
+	if err != nil || len(hits) != 1 || hits[0].SessionID != "pi:other" {
+		t.Fatalf("recent: hits = %+v, err = %v", hits, err)
+	}
+	hits, err = ix.Search("zebra", SearchOpts{SessionID: "pi:mine"})
+	if err != nil || len(hits) == 0 || hits[0].SessionID != "pi:mine" {
+		t.Fatalf("--in still reaches the session: hits = %+v, err = %v", hits, err)
+	}
+}
+
+func TestCommandShaped(t *testing.T) {
+	for arg, want := range map[string]bool{
+		"read": true, "task": true, "last": true, "rv-4811": true,
+		"remote chat": false, "--json": false, "Deploy": false, "": false,
+	} {
+		if got := commandShaped(arg); got != want {
+			t.Errorf("commandShaped(%q) = %v, want %v", arg, got, want)
+		}
+	}
+}
+
+// TestShowHint: read verbs and bare session ids point at `recall show`;
+// other words do not.
+func TestShowHint(t *testing.T) {
+	for _, c := range []struct {
+		cmd  string
+		args []string
+		want string
+	}{
+		{"read", []string{"pi:019e"}, "recall show pi:019e"},
+		{"transcript", nil, "recall show <session-id>"},
+		{"pi:019e-aa", []string{"--range", "1:5"}, "recall show pi:019e-aa --range 1:5"},
+		{"source:pi", nil, ""},
+		{"error:timeout", nil, ""},
+		{"deploy", nil, ""},
+	} {
+		if got := showHint(c.cmd, c.args); got != c.want {
+			t.Errorf("showHint(%q, %q) = %q, want %q", c.cmd, c.args, got, c.want)
+		}
 	}
 }
