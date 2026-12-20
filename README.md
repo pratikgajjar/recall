@@ -181,7 +181,7 @@ All filters apply. Row limits do not apply.
 
 | Tool | Files | Notes |
 |---|---|---|
-| pi | `~/.pi/agent/sessions/<cwd>/*.jsonl` | Append-only JSONL. recall reads only the new lines. |
+| pi | `~/.pi/agent/sessions/<cwd>/*.jsonl`, `~/.pi/agent/subagents/`, and sessions [Sova](https://github.com/pratikgajjar/sova) keeps in its store | Append-only JSONL. recall reads only the new lines; for a stored session, only the entries added since the last pass (`POST /kv/sessions`, `/kv/session` on `SOVA_URL`, default `127.0.0.1:7717`; `RECALL_SOVA_URL=off` reads files only). |
 | Claude Code | `~/.claude/projects/<cwd>/*.jsonl` | Append-only JSONL. |
 | Codex CLI | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` | Append-only JSONL. |
 | Cursor | `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb` | SQLite, opened read-only. `workspaceStorage` gives the project folder. |

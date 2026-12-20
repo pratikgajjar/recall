@@ -1,5 +1,7 @@
 -- pi.lua — index pi agent sessions (~/.pi/agent/sessions/<cwd>/<ts>_<id>.jsonl)
--- Pure transform; reproduces the built-in Go adapter (see lua_test.go).
+-- Pure transform; reproduces the built-in Go adapter on files (see lua_test.go).
+-- Sessions Sova keeps in its store have no file; only the built-in adapter
+-- reads those (sova_store.go), so installing this plugin over it loses them.
 
 -- pi content is a string or an array of typed parts (text/toolCall/toolResult).
 -- arg_summary picks the field that identifies what a call did and clips it, so
