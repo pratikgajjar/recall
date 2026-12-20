@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/pratikgajjar/recall/index"
 )
 
 // CursorAgentAdapter indexes Cursor Agent CLI transcripts, stored at
@@ -100,7 +102,7 @@ func (a *CursorAgentAdapter) ScanStream(ctx context.Context, prev string, emit E
 		return be.add(Session{
 			Source: "cursor-agent", SourceID: sid,
 			Project:   cursorAgentSlug(path),
-			Title:     cursorSidebarTitle(chatTitles, sid, titleFromPrompt(p.firstUser)),
+			Title:     cursorSidebarTitle(chatTitles, sid, index.TitleFromPrompt(p.firstUser)),
 			StartedAt: mtimeMs, EndedAt: mtimeMs, MsgCount: len(p.msgs), Chars: p.chars,
 		}, p.msgs)
 	})
@@ -170,12 +172,12 @@ func (a *CursorAgentAdapter) parse(ctx context.Context, path string, startOffset
 		if text == "" {
 			return nil
 		}
-		if rec.Role == "user" && res.firstUser == "" && !looksLikeWrapper(text) {
+		if rec.Role == "user" && res.firstUser == "" && !index.LooksLikeWrapper(text) {
 			res.firstUser = text
 		}
 		res.chars += int64(len(text))
-		if truncate && len(text) > indexTextMax {
-			text = text[:indexTextMax]
+		if truncate && len(text) > index.IndexTextMax {
+			text = text[:index.IndexTextMax]
 		}
 		res.msgs = append(res.msgs, Message{SourceID: res.sessID, Idx: idx, Role: rec.Role, TS: 0, Text: text})
 		idx++
@@ -234,7 +236,7 @@ func flattenCursorAgent(parts []cursorAgentPart, role string) string {
 			b.WriteString("[tool_use:")
 			b.WriteString(p.Name)
 			b.WriteByte(']')
-			if a := argSummary(p.Input); a != "" {
+			if a := index.ArgSummary(p.Input); a != "" {
 				b.WriteByte(' ')
 				b.WriteString(a)
 			}

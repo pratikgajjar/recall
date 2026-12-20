@@ -1,9 +1,11 @@
-package main
+package index
 
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"strconv"
 	"strings"
@@ -58,7 +60,7 @@ func sampleSession(n int) (*Session, []Message) {
 func TestRenderTranscriptHeadersAreSelfLocating(t *testing.T) {
 	s, msgs := sampleSession(10)
 	var b bytes.Buffer
-	if err := renderTranscript(&b, s, msgs, transcriptOpts{Range: "3:6"}); err != nil {
+	if err := RenderTranscript(&b, s, msgs, TranscriptOpts{Range: "3:6"}); err != nil {
 		t.Fatal(err)
 	}
 	out := b.String()
@@ -81,7 +83,7 @@ func TestRenderTranscriptHeadersAreSelfLocating(t *testing.T) {
 func TestRenderOutlineMatchesRange(t *testing.T) {
 	s, msgs := sampleSession(5)
 	var b bytes.Buffer
-	if err := renderTranscript(&b, s, msgs, transcriptOpts{Outline: true}); err != nil {
+	if err := RenderTranscript(&b, s, msgs, TranscriptOpts{Outline: true}); err != nil {
 		t.Fatal(err)
 	}
 	out := b.String()
@@ -98,25 +100,25 @@ func TestRenderOutlineMatchesRange(t *testing.T) {
 
 func TestApplyBigSessionCap(t *testing.T) {
 	// Big session, no explicit slice → switch to outline + emit a note.
-	opts, prelude := applyBigSessionCap(transcriptOpts{}, bigSessionThreshold+1)
+	opts, prelude := ApplyBigSessionCap(TranscriptOpts{}, bigSessionThreshold+1)
 	if !opts.Outline || prelude == "" {
 		t.Errorf("big + no slice: want outline+note, got outline=%v prelude=%q", opts.Outline, prelude)
 	}
 
 	// Big session, but caller asked for a range → leave them alone.
-	opts, prelude = applyBigSessionCap(transcriptOpts{Range: "0:50"}, 10000)
+	opts, prelude = ApplyBigSessionCap(TranscriptOpts{Range: "0:50"}, 10000)
 	if opts.Outline || prelude != "" {
 		t.Errorf("explicit range must not be overridden, got outline=%v prelude=%q", opts.Outline, prelude)
 	}
 
 	// Big session, caller asked for outline → no double-handling.
-	opts, prelude = applyBigSessionCap(transcriptOpts{Outline: true}, 10000)
+	opts, prelude = ApplyBigSessionCap(TranscriptOpts{Outline: true}, 10000)
 	if !opts.Outline || prelude != "" {
 		t.Errorf("explicit outline must not get a note, got prelude=%q", prelude)
 	}
 
 	// Small session → no cap, untouched.
-	opts, prelude = applyBigSessionCap(transcriptOpts{}, bigSessionThreshold)
+	opts, prelude = ApplyBigSessionCap(TranscriptOpts{}, bigSessionThreshold)
 	if opts.Outline || prelude != "" {
 		t.Errorf("small session must not be capped, got outline=%v", opts.Outline)
 	}
@@ -136,8 +138,8 @@ func TestCanonicalRole(t *testing.T) {
 		"system":               "system", // unknown role passed through
 	}
 	for in, want := range cases {
-		if got := canonicalRole(in); got != want {
-			t.Errorf("canonicalRole(%q) = %q, want %q", in, got, want)
+		if got := CanonicalRole(in); got != want {
+			t.Errorf("CanonicalRole(%q) = %q, want %q", in, got, want)
 		}
 	}
 }
@@ -154,7 +156,7 @@ func TestRoleFilterKeepsAbsoluteIndices(t *testing.T) {
 	}
 
 	var b bytes.Buffer
-	if err := renderTranscript(&b, s, msgs, transcriptOpts{Roles: "user,assistant"}); err != nil {
+	if err := RenderTranscript(&b, s, msgs, TranscriptOpts{Roles: "user,assistant"}); err != nil {
 		t.Fatal(err)
 	}
 	out := b.String()
@@ -177,7 +179,7 @@ func TestRoleFilterKeepsAbsoluteIndices(t *testing.T) {
 
 	// 'tool' canonicalises so --role tool catches toolCall AND toolResult.
 	b.Reset()
-	if err := renderTranscript(&b, s, msgs, transcriptOpts{Roles: "tool"}); err != nil {
+	if err := RenderTranscript(&b, s, msgs, TranscriptOpts{Roles: "tool"}); err != nil {
 		t.Fatal(err)
 	}
 	out = b.String()
@@ -187,7 +189,7 @@ func TestRoleFilterKeepsAbsoluteIndices(t *testing.T) {
 }
 
 func TestRoleFilterCountsAsExplicitSliceForBigSessionCap(t *testing.T) {
-	opts, prelude := applyBigSessionCap(transcriptOpts{Roles: "user"}, 10000)
+	opts, prelude := ApplyBigSessionCap(TranscriptOpts{Roles: "user"}, 10000)
 	if opts.Outline || prelude != "" {
 		t.Errorf("explicit role must not be capped, got outline=%v prelude=%q", opts.Outline, prelude)
 	}
@@ -225,7 +227,7 @@ func TestClipAppliesOnlyToToolRoles(t *testing.T) {
 		{Idx: 1, Role: "toolResult", Text: long},
 	}
 	var b strings.Builder
-	if err := renderTranscript(&b, s, msgs, transcriptOpts{ToolChars: 600}); err != nil {
+	if err := RenderTranscript(&b, s, msgs, TranscriptOpts{ToolChars: 600}); err != nil {
 		t.Fatal(err)
 	}
 	out := b.String()
@@ -249,7 +251,7 @@ func TestOutlineCollapsesToolRuns(t *testing.T) {
 		{Idx: 4, Role: "assistant", Text: "Here is the answer."},
 	}
 	var b strings.Builder
-	if err := renderTranscript(&b, s, msgs, transcriptOpts{Outline: true}); err != nil {
+	if err := RenderTranscript(&b, s, msgs, TranscriptOpts{Outline: true}); err != nil {
 		t.Fatal(err)
 	}
 	out := b.String()
@@ -324,7 +326,7 @@ func TestOutlineAdaptsDensityOnBigSessions(t *testing.T) {
 		msgs = append(msgs, Message{Idx: i, Role: role, Text: text})
 	}
 	var b strings.Builder
-	if err := renderTranscript(&b, s, msgs, transcriptOpts{Outline: true}); err != nil {
+	if err := RenderTranscript(&b, s, msgs, TranscriptOpts{Outline: true}); err != nil {
 		t.Fatal(err)
 	}
 	out := b.String()
@@ -342,7 +344,7 @@ func TestOutlineAdaptsDensityOnBigSessions(t *testing.T) {
 	}
 	// An explicit role filter means the caller chose: honour it, full density.
 	var b2 strings.Builder
-	if err := renderTranscript(&b2, s, msgs, transcriptOpts{Outline: true, Roles: "user,assistant"}); err != nil {
+	if err := RenderTranscript(&b2, s, msgs, TranscriptOpts{Outline: true, Roles: "user,assistant"}); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(b2.String(), "narration line number 1 ") {
@@ -359,7 +361,7 @@ func TestTranscriptOutputBudget(t *testing.T) {
 		msgs = append(msgs, Message{Idx: i, Role: "assistant", Text: strings.Repeat("word ", 200)})
 	}
 	var b strings.Builder
-	if err := renderTranscript(&b, s, msgs, transcriptOpts{Range: "0:300", MaxChars: 20000}); err != nil {
+	if err := RenderTranscript(&b, s, msgs, TranscriptOpts{Range: "0:300", MaxChars: 20000}); err != nil {
 		t.Fatal(err)
 	}
 	out := b.String()
@@ -379,7 +381,7 @@ func TestTranscriptOutputBudget(t *testing.T) {
 	}
 	// Unbounded still means unbounded.
 	var full strings.Builder
-	if err := renderTranscript(&full, s, msgs, transcriptOpts{Range: "0:300", MaxChars: 0}); err != nil {
+	if err := RenderTranscript(&full, s, msgs, TranscriptOpts{Range: "0:300", MaxChars: 0}); err != nil {
 		t.Fatal(err)
 	}
 	if full.Len() <= len(out) {
@@ -396,7 +398,7 @@ func TestOutlineBudgetIsAHardStop(t *testing.T) {
 		msgs = append(msgs, Message{Idx: i, Role: "user", Text: "question number " + strconv.Itoa(i)})
 	}
 	var b strings.Builder
-	if err := renderTranscript(&b, s, msgs, transcriptOpts{Outline: true}); err != nil {
+	if err := RenderTranscript(&b, s, msgs, TranscriptOpts{Outline: true}); err != nil {
 		t.Fatal(err)
 	}
 	out := b.String()
@@ -416,7 +418,7 @@ func TestOutlineHonoursRange(t *testing.T) {
 		msgs = append(msgs, Message{Idx: i, Role: "user", Text: "turn " + strconv.Itoa(i)})
 	}
 	var b strings.Builder
-	if err := renderTranscript(&b, s, msgs, transcriptOpts{Outline: true, Range: "40:"}); err != nil {
+	if err := RenderTranscript(&b, s, msgs, TranscriptOpts{Outline: true, Range: "40:"}); err != nil {
 		t.Fatal(err)
 	}
 	out := b.String()
@@ -445,7 +447,9 @@ func TestPrintHitsWithContextWritesToWriter(t *testing.T) {
 	var b bytes.Buffer
 	// Adapter lookup will fail for the synthetic source; what matters here is
 	// that the header lands in the buffer and nothing escapes to stdout.
-	_ = printHitsWithContext(context.Background(), &b, ix, hits, 1)
+	_ = WriteHitsWithContext(context.Background(), &b, hits, 1, func(context.Context, io.Writer, string, TranscriptOpts) error {
+		return errors.New("no source for a synthetic session")
+	})
 	if b.Len() == 0 {
 		t.Fatal("nothing written to the provided writer")
 	}
@@ -474,7 +478,9 @@ func TestContextHoistsSharedSessionHeader(t *testing.T) {
 		t.Fatalf("need >=2 hits in one session, got %d (%v)", len(hits), err)
 	}
 	var b bytes.Buffer
-	_ = printHitsWithContext(context.Background(), &b, ix, hits, 1)
+	_ = WriteHitsWithContext(context.Background(), &b, hits, 1, func(_ context.Context, w io.Writer, _ string, opts TranscriptOpts) error {
+		return RenderTranscript(w, &Session{Source: "pi", SourceID: "s1", Title: "caching"}, msgs, opts)
+	})
 	out := b.String()
 	if n := strings.Count(out, "pi:s1"); n != 1 {
 		t.Errorf("session id should appear once, got %d:\n%s", n, out)
@@ -525,7 +531,7 @@ func TestFilteredOutlineIsBudgetedAndPageable(t *testing.T) {
 	s := &Session{Source: "pi", SourceID: "big", Title: "big", MsgCount: len(msgs)}
 
 	var buf strings.Builder
-	if err := renderOutline(&buf, s, msgs, transcriptOpts{Roles: "user,assistant"}); err != nil {
+	if err := renderOutline(&buf, s, msgs, TranscriptOpts{Roles: "user,assistant"}); err != nil {
 		t.Fatal(err)
 	}
 	out := buf.String()
@@ -550,7 +556,7 @@ func TestFilteredOutlineIsBudgetedAndPageable(t *testing.T) {
 		t.Fatalf("resume position %d is not inside the session", next)
 	}
 	var page2 strings.Builder
-	if err := renderOutline(&page2, s, msgs, transcriptOpts{
+	if err := renderOutline(&page2, s, msgs, TranscriptOpts{
 		Roles: "user,assistant", Range: fmt.Sprintf("%d:", next)}); err != nil {
 		t.Fatalf("the continuation it suggested does not work: %v", err)
 	}
@@ -560,7 +566,7 @@ func TestFilteredOutlineIsBudgetedAndPageable(t *testing.T) {
 
 	// A small filtered outline is untouched.
 	var small strings.Builder
-	if err := renderOutline(&small, s, msgs[:5], transcriptOpts{Roles: "user,assistant"}); err != nil {
+	if err := renderOutline(&small, s, msgs[:5], TranscriptOpts{Roles: "user,assistant"}); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(small.String(), "clipped") {

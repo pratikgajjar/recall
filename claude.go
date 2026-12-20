@@ -8,7 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
+
+	"github.com/pratikgajjar/recall/index"
 )
 
 type ClaudeAdapter struct {
@@ -92,7 +93,7 @@ func (a *ClaudeAdapter) ScanStream(ctx context.Context, prev string, emit EmitFu
 			}
 			if err := be.add(Session{
 				Source: "claude", SourceID: sessID,
-				Project: proj, Title: titleFromPrompt(p.firstUser),
+				Project: proj, Title: index.TitleFromPrompt(p.firstUser),
 				StartedAt: p.startedAt, EndedAt: p.endedAt,
 				MsgCount: len(p.msgs), Chars: p.chars,
 			}, p.msgs); err != nil {
@@ -163,7 +164,7 @@ func (a *ClaudeAdapter) parse(ctx context.Context, path string, startOffset int6
 		if ev.Type != "user" && ev.Type != "assistant" {
 			return nil
 		}
-		ts := parseClaudeTime(ev.Timestamp)
+		ts := index.ParseTime(ev.Timestamp)
 		if ts > 0 {
 			if res.startedAt == 0 || ts < res.startedAt {
 				res.startedAt = ts
@@ -176,12 +177,12 @@ func (a *ClaudeAdapter) parse(ctx context.Context, path string, startOffset int6
 		if text == "" {
 			return nil
 		}
-		if ev.Type == "user" && res.firstUser == "" && !looksLikeWrapper(text) {
+		if ev.Type == "user" && res.firstUser == "" && !index.LooksLikeWrapper(text) {
 			res.firstUser = text
 		}
 		res.chars += int64(len(text))
-		if truncate && len(text) > indexTextMax {
-			text = text[:indexTextMax]
+		if truncate && len(text) > index.IndexTextMax {
+			text = text[:index.IndexTextMax]
 		}
 		role := ev.Type
 		if t := ev.Message.toolFor(callNames); t != "" {
@@ -362,7 +363,7 @@ func (m ClaudeMessage) TextWithCalls(callNames map[string]string) string {
 			b.WriteString("[tool_use:")
 			b.WriteString(p.Name)
 			b.WriteByte(']')
-			if a := argSummary(p.Input); a != "" {
+			if a := index.ArgSummary(p.Input); a != "" {
 				b.WriteByte(' ')
 				b.WriteString(a)
 			}
@@ -372,7 +373,7 @@ func (m ClaudeMessage) TextWithCalls(callNames map[string]string) string {
 			}
 			t := p.Content
 			if len(t) > 400 {
-				t = clipUTF8(t, 400)
+				t = index.ClipUTF8(t, 400)
 			}
 			if b.Len() > 0 {
 				b.WriteByte('\n')
@@ -384,49 +385,9 @@ func (m ClaudeMessage) TextWithCalls(callNames map[string]string) string {
 	return b.String()
 }
 
-func parseClaudeTime(s string) int64 {
-	if s == "" {
-		return 0
-	}
-	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
-		if t, err := time.Parse(layout, s); err == nil {
-			return t.UnixMilli()
-		}
-	}
-	return 0
-}
-
 func unsanitize(s string) string {
 	if !strings.HasPrefix(s, "-") {
 		return s
 	}
 	return strings.ReplaceAll(s, "-", "/")
-}
-
-func looksLikeWrapper(text string) bool {
-	t := strings.TrimSpace(text)
-	return strings.HasPrefix(t, "<command-message>") ||
-		strings.HasPrefix(t, "<command-name>") ||
-		strings.HasPrefix(t, "<local-command-") ||
-		strings.HasPrefix(t, "# AGENTS.md") ||
-		strings.HasPrefix(t, "<environment_context>") ||
-		strings.HasPrefix(t, "<user_instructions>")
-}
-
-func titleFromPrompt(p string) string {
-	p = strings.TrimSpace(p)
-	if p == "" {
-		return ""
-	}
-
-	if i := strings.Index(p, "</command-args>"); i > 0 {
-		p = p[:i]
-	}
-	p = strings.NewReplacer("<command-name>", "", "</command-name>", " ",
-		"<command-args>", "", "<command-message>", "", "</command-message>", " ").Replace(p)
-	p = strings.Join(strings.Fields(p), " ")
-	if len(p) > 80 {
-		p = clipUTF8(p, 80)
-	}
-	return p
 }

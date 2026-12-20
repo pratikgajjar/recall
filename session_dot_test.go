@@ -6,13 +6,15 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/pratikgajjar/recall/index"
 )
 
 func TestSessionDotUsesPiIdentityNotNewestInCWD(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "index.sqlite")
 	t.Setenv("RECALL_INDEX", path)
 	t.Setenv("PI_SESSION_ID", "mine")
-	ix, err := openIndex(path)
+	ix, err := index.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,7 +35,7 @@ func TestSessionDotUsesPiIdentityNotNewestInCWD(t *testing.T) {
 	}
 	ix.Close()
 
-	ix, err = openIndexRead(path)
+	ix, err = index.OpenRead(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +56,7 @@ func TestSessionDotUsesPiIdentityNotNewestInCWD(t *testing.T) {
 func TestSessionDotFailsClosed(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "index.sqlite")
 	t.Setenv("RECALL_INDEX", path)
-	ix, err := openIndex(path)
+	ix, err := index.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +73,7 @@ func TestSessionDotFailsClosed(t *testing.T) {
 	if err := runFind([]string{"hello", "--in", "."}); err == nil || !strings.Contains(err.Error(), "recall index") {
 		t.Fatalf("find --in . must reject unindexed identity, got %v", err)
 	}
-	ix, err = openIndexRead(path)
+	ix, err = index.OpenRead(path)
 	if err != nil {
 		t.Fatal(err)
 	}

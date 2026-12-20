@@ -2,28 +2,11 @@ package main
 
 import (
 	"context"
-	"fmt"
-	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/pratikgajjar/recall/index"
 )
-
-func codexMeta(id, cwd, ts string) string {
-	return fmt.Sprintf(`{"type":"session_meta","timestamp":%q,"payload":{"id":%q,"cwd":%q,"timestamp":%q}}`, ts, id, cwd, ts)
-}
-
-func codexMsg(role, text, ts string) string {
-	return fmt.Sprintf(`{"type":"response_item","timestamp":%q,"payload":{"type":"message","role":%q,"content":[{"type":"text","text":%q}]}}`, ts, role, text)
-}
-
-func codexCall(name, args, ts string) string {
-	return fmt.Sprintf(`{"type":"response_item","timestamp":%q,"payload":{"type":"function_call","name":%q,"arguments":%q}}`, ts, name, args)
-}
-
-// codex sessions live under <root>/YYYY/MM/DD/rollout-*.jsonl
-func codexPath(root, sessID string) string {
-	return filepath.Join(root, "2026", "05", "02", "rollout-2026-05-02-"+sessID+".jsonl")
-}
 
 func TestCodexScanFull(t *testing.T) {
 	root := t.TempDir()
@@ -62,7 +45,7 @@ func TestCodexScanFull(t *testing.T) {
 	// The role is qualified with the tool name ("tool:shell") so a transcript can
 	// attribute the output; what must hold is that it still canonicalises to
 	// "tool", which is what --role filtering keys on.
-	if canonicalRole(mm[2].Role) != "tool" {
+	if index.CanonicalRole(mm[2].Role) != "tool" {
 		t.Errorf("function_call should canonicalise to tool, got %q", mm[2].Role)
 	}
 	if !strings.HasPrefix(mm[2].Role, "tool:") {

@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/pratikgajjar/recall/index"
 )
 
 type CursorAdapter struct {
@@ -286,7 +288,7 @@ func (a *CursorAdapter) readComposers(ctx context.Context, db *sql.DB, cids []st
 		var chars int64
 		for idx, b := range ordered {
 			role := bubbleRole(b.ttype)
-			if role == "user" && firstUser == "" && !looksLikeWrapper(b.text) {
+			if role == "user" && firstUser == "" && !index.LooksLikeWrapper(b.text) {
 				firstUser = b.text
 			}
 			chars += int64(len(b.text))
@@ -294,7 +296,7 @@ func (a *CursorAdapter) readComposers(ctx context.Context, db *sql.DB, cids []st
 		}
 		title := c.Name
 		if title == "" {
-			title = titleFromPrompt(firstUser)
+			title = index.TitleFromPrompt(firstUser)
 		}
 		sessions = append(sessions, Session{
 			Source: "cursor", SourceID: cid, Project: cidToProject[cid],

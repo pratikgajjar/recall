@@ -4,11 +4,11 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/pratikgajjar/recall/index"
 	lua "github.com/yuin/gopher-lua"
 )
 
@@ -21,18 +21,6 @@ func luaAdapterFor(t *testing.T, pluginPath, root string) *luaAdapter {
 	}
 	man.roots = []string{root}
 	return &luaAdapter{path: pluginPath, man: man, batchSessions: 1}
-}
-
-func sortSessions(s []Session) {
-	sort.Slice(s, func(i, j int) bool { return s[i].SourceID < s[j].SourceID })
-}
-func sortMessages(m []Message) {
-	sort.Slice(m, func(i, j int) bool {
-		if m[i].SourceID != m[j].SourceID {
-			return m[i].SourceID < m[j].SourceID
-		}
-		return m[i].Idx < m[j].Idx
-	})
 }
 
 // assertParity scans a fixture with both the built-in Go adapter and the Lua
@@ -49,38 +37,6 @@ func assertParity(t *testing.T, label string, goAd, luaAd Adapter) {
 	}
 	compareSessions(t, label, gs, ls)
 	compareMessages(t, label, gm, lm)
-}
-
-func compareSessions(t *testing.T, label string, want, got []Session) {
-	t.Helper()
-	if len(want) != len(got) {
-		t.Fatalf("%s: session count: go=%d lua=%d", label, len(want), len(got))
-	}
-	sortSessions(want)
-	sortSessions(got)
-	for i := range want {
-		w, g := want[i], got[i]
-		if w.Source != g.Source || w.SourceID != g.SourceID || w.Project != g.Project ||
-			w.Title != g.Title || w.StartedAt != g.StartedAt || w.EndedAt != g.EndedAt ||
-			w.MsgCount != g.MsgCount || w.Append != g.Append {
-			t.Errorf("%s: session mismatch:\n  go  = %+v\n  lua = %+v", label, w, g)
-		}
-	}
-}
-
-func compareMessages(t *testing.T, label string, want, got []Message) {
-	t.Helper()
-	if len(want) != len(got) {
-		t.Fatalf("%s: message count: go=%d lua=%d", label, len(want), len(got))
-	}
-	sortMessages(want)
-	sortMessages(got)
-	for i := range want {
-		w, g := want[i], got[i]
-		if w.SourceID != g.SourceID || w.Idx != g.Idx || w.Role != g.Role || w.TS != g.TS || w.Text != g.Text {
-			t.Errorf("%s: message %d mismatch:\n  go  = %+v\n  lua = %+v", label, i, w, g)
-		}
-	}
 }
 
 func TestLuaParityClaude(t *testing.T) {
@@ -259,26 +215,6 @@ func luaAdapterForKV(t *testing.T, pluginPath, dbPath string) *luaAdapter {
 	}
 	man.source = dbPath
 	return &luaAdapter{path: pluginPath, man: man, batchSessions: 1}
-}
-
-// compareSessionsIgnoreProject is compareSessions minus the Project field.
-// Used where the Lua port reaches a parity-tested source but its v1 manifest
-// doesn't yet model the auxiliary scan that yields the project path.
-func compareSessionsIgnoreProject(t *testing.T, label string, want, got []Session) {
-	t.Helper()
-	if len(want) != len(got) {
-		t.Fatalf("%s: session count: go=%d lua=%d", label, len(want), len(got))
-	}
-	sortSessions(want)
-	sortSessions(got)
-	for i := range want {
-		w, g := want[i], got[i]
-		if w.Source != g.Source || w.SourceID != g.SourceID ||
-			w.Title != g.Title || w.StartedAt != g.StartedAt || w.EndedAt != g.EndedAt ||
-			w.MsgCount != g.MsgCount || w.Append != g.Append {
-			t.Errorf("%s: session mismatch:\n  go  = %+v\n  lua = %+v", label, w, g)
-		}
-	}
 }
 
 // TestLuaParityClaudeArrayToolResult guards the real-world case (found by
@@ -822,7 +758,7 @@ func TestClaudeToolCallsAreAttributed(t *testing.T) {
 		}
 		if strings.HasPrefix(m.Role, "toolResult:Bash") {
 			sawAttribution = true
-			if canonicalRole(m.Role) != "tool" {
+			if index.CanonicalRole(m.Role) != "tool" {
 				t.Errorf("qualified role must still filter as tool, got %q", m.Role)
 			}
 		}

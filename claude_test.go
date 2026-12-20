@@ -2,18 +2,11 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"path/filepath"
 	"testing"
+
+	"github.com/pratikgajjar/recall/index"
 )
-
-func claudeUser(text, ts, cwd string) string {
-	return fmt.Sprintf(`{"type":"user","timestamp":%q,"cwd":%q,"message":{"role":"user","content":%q}}`, ts, cwd, text)
-}
-
-func claudeAssistant(text, ts string) string {
-	return fmt.Sprintf(`{"type":"assistant","timestamp":%q,"message":{"role":"assistant","content":[{"type":"text","text":%q}]}}`, ts, text)
-}
 
 func TestClaudeScanFull(t *testing.T) {
 	root := t.TempDir()
@@ -114,7 +107,7 @@ func TestClaudeAppendIncremental(t *testing.T) {
 func TestClaudeFetchUntruncated(t *testing.T) {
 	root := t.TempDir()
 	long := ""
-	for i := 0; i < excerptMax+500; i++ {
+	for i := 0; i < index.ExcerptMax+500; i++ {
 		long += "x"
 	}
 	path := filepath.Join(root, "-work-acme-api", "sess-claude-3.jsonl")
@@ -123,30 +116,23 @@ func TestClaudeFetchUntruncated(t *testing.T) {
 	)
 	ad := &ClaudeAdapter{Root: root}
 
-	// Scan hands the indexer the whole message, up to indexTextMax. It used to
-	// cut at excerptMax, which left everything past it unsearchable for good;
+	// Scan hands the indexer the whole message, up to index.IndexTextMax. It used to
+	// cut at ExcerptMax, which left everything past it unsearchable for good;
 	// the indexer now keeps the opening and windows the rest into the tail
 	// column instead.
 	_, msgs, _, err := ad.Scan(context.Background(), "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := len(msgs[0].Text); got != excerptMax+500 {
-		t.Errorf("scanned len = %d, want the message intact at %d", got, excerptMax+500)
-	}
-	head, tail := splitForIndex(msgs[0].Text)
-	if len(head) > excerptMax {
-		t.Errorf("head is %d, over excerptMax %d", len(head), excerptMax)
-	}
-	if len(tail) == 0 {
-		t.Error("the part past excerptMax should be windowed into the tail column")
+	if got := len(msgs[0].Text); got != index.ExcerptMax+500 {
+		t.Errorf("scanned len = %d, want the message intact at %d", got, index.ExcerptMax+500)
 	}
 	// Fetch returns the full untruncated message.
 	full, err := ad.Fetch(context.Background(), "sess-claude-3")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := len(full[0].Text); got != excerptMax+500 {
-		t.Errorf("fetched len = %d, want %d", got, excerptMax+500)
+	if got := len(full[0].Text); got != index.ExcerptMax+500 {
+		t.Errorf("fetched len = %d, want %d", got, index.ExcerptMax+500)
 	}
 }

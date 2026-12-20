@@ -1,4 +1,4 @@
-package main
+package index
 
 import (
 	"database/sql"
@@ -6,9 +6,6 @@ import (
 	"fmt"
 	"time"
 )
-
-// Tag writers for tests: v0.13.0 removed the `tag` command, and --tag still
-// filters on tags written before it.
 
 // sessionExists reports whether a session id is present in the index. Tagging a
 // non-indexed id is almost always a typo, so callers reject it up front.

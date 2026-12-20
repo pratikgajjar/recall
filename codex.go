@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/pratikgajjar/recall/index"
 )
 
 type CodexAdapter struct {
@@ -116,7 +118,7 @@ type codexParse struct {
 func (p codexParse) session(sourceID string) Session {
 	s := p.usage
 	s.Source, s.SourceID = "codex", sourceID
-	s.Project, s.Title = p.project, titleFromPrompt(p.firstUser)
+	s.Project, s.Title = p.project, index.TitleFromPrompt(p.firstUser)
 	s.StartedAt, s.EndedAt = p.startedAt, p.endedAt
 	s.MsgCount = len(p.msgs)
 	return s
@@ -141,7 +143,7 @@ func (a *CodexAdapter) parse(ctx context.Context, path string, startOffset int64
 		if JSONUnmarshal(line, &ev) != nil {
 			return nil
 		}
-		ts := parseClaudeTime(ev.Timestamp)
+		ts := index.ParseTime(ev.Timestamp)
 		switch ev.Type {
 		case "session_meta":
 			if ev.Payload.ID != "" {
@@ -150,7 +152,7 @@ func (a *CodexAdapter) parse(ctx context.Context, path string, startOffset int64
 			if ev.Payload.CWD != "" {
 				res.project = ev.Payload.CWD
 			}
-			if t := parseClaudeTime(ev.Payload.Timestamp); t > 0 {
+			if t := index.ParseTime(ev.Payload.Timestamp); t > 0 {
 				res.startedAt = t
 			} else if ts > 0 {
 				res.startedAt = ts
@@ -179,11 +181,11 @@ func (a *CodexAdapter) parse(ctx context.Context, path string, startOffset int64
 			if res.startedAt == 0 || (ts > 0 && ts < res.startedAt) {
 				res.startedAt = ts
 			}
-			if role == "user" && res.firstUser == "" && !looksLikeWrapper(text) {
+			if role == "user" && res.firstUser == "" && !index.LooksLikeWrapper(text) {
 				res.firstUser = text
 			}
-			if truncate && len(text) > indexTextMax {
-				text = text[:indexTextMax]
+			if truncate && len(text) > index.IndexTextMax {
+				text = text[:index.IndexTextMax]
 			}
 			res.msgs = append(res.msgs, Message{SourceID: res.sessID, Idx: idx, Role: role, TS: ts, Text: text})
 			idx++
@@ -307,18 +309,18 @@ func (p CodexPayload) flatten(callNames map[string]string) (role, text string) {
 		}
 		// The role names the tool, so repeating it in the body is the same
 		// redundancy the message header used to carry.
-		if a := argSummary(json.RawMessage(p.Arguments)); a != "" {
+		if a := index.ArgSummary(json.RawMessage(p.Arguments)); a != "" {
 			return "tool:" + p.Name, a
 		}
 		args := p.Arguments
 		if len(args) > 400 {
-			args = clipUTF8(args, 400)
+			args = index.ClipUTF8(args, 400)
 		}
 		return "tool:" + p.Name, args
 	case "function_call_output":
 		s := p.Output.Content
 		if len(s) > 400 {
-			s = clipUTF8(s, 400)
+			s = index.ClipUTF8(s, 400)
 		}
 		// The "[output] " prefix said what the role already says; naming the tool
 		// in the role is both shorter and more informative.
