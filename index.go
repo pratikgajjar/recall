@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -1388,6 +1387,12 @@ func (ix *Index) searchMatch(ftsQuery string, opts SearchOpts) ([]Hit, error) {
 		where = append(where, clause)
 		args = append(args, tagArgs...)
 	}
+	// Leave out the caller in SQL, before LIMIT: dropping its rows after the
+	// scan underfilled the page, and emptied it when the caller held them all.
+	if opts.ExcludeSession != "" {
+		where = append(where, "s.id != ?")
+		args = append(args, opts.ExcludeSession)
+	}
 
 	// Time bounds apply to when a message was said, not when its session
 	// began: a pane lives for days, and --since 2d used to hide most of today.
@@ -1484,6 +1489,9 @@ func (ix *Index) scanHitsCounted(rows *sql.Rows, opts SearchOpts) ([]Hit, int, e
 		if err := rows.Scan(&h.SessionID, &h.Source, &h.SourceID, &h.Project, &h.Title,
 			&h.StartedAt, &h.MsgIdx, &h.Role, &h.Snippet, &h.Rank, &h.At); err != nil {
 			return nil, 0, err
+		}
+		if opts.ExcludeSession != "" && h.SessionID == opts.ExcludeSession {
+			continue
 		}
 		// Collapsing to one hit per session is right when ranking sessions against
 		// each other. Inside a single session it is wrong: the caller has already
@@ -1640,6 +1648,10 @@ func (ix *Index) recent(opts SearchOpts) ([]Hit, error) {
 		where = append(where, "id = ?")
 		args = append(args, opts.SessionID)
 	}
+	if opts.ExcludeSession != "" {
+		where = append(where, "id != ?")
+		args = append(args, opts.ExcludeSession)
+	}
 	if opts.Source != "" {
 		where = append(where, sourceClause("source"))
 		args = append(args, opts.Source, opts.Source)
@@ -1700,6 +1712,10 @@ type SearchOpts struct {
 	Limit     int
 	Tags      []string // session must carry ALL of these tags (AND)
 	SessionID string   // restrict to one session (search inside a transcript)
+	// ExcludeSession drops one session from the hits: find leaves out the
+	// calling Pi session. Applied while scanning rows, so a pooled search
+	// still digs deeper to fill the page.
+	ExcludeSession string
 
 	// minRowid bounds a search to FTS rows at or above it (searchAny).
 	minRowid int64
@@ -1887,143 +1903,6 @@ func (ix *Index) ModelStats(opts SearchOpts) ([]ModelRow, error) {
 	return out, rows.Err()
 }
 
-func (ix *Index) Related(id string, limit int) ([]Hit, error) {
-	if limit <= 0 {
-		limit = 10
-	}
-
-	var title string
-	err := ix.db.QueryRow(`SELECT COALESCE(title,'') FROM sessions WHERE id = ?`, id).Scan(&title)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ix.missingSessionError(id)
-	}
-	if err != nil {
-		return nil, err
-	}
-	snippets, err := ix.openingTexts(id, 6)
-	if err != nil {
-		return nil, err
-	}
-	if title == "" && len(snippets) == 0 {
-		return nil, fmt.Errorf("session %s is empty", id)
-	}
-	query := topTerms(title+" "+strings.Join(snippets, " "), 6)
-	hits, err := ix.Search(query, SearchOpts{Limit: limit + 1})
-	if err != nil {
-		return nil, err
-	}
-
-	out := make([]Hit, 0, limit)
-	seen := map[string]bool{id: true}
-	add := func(hs []Hit) {
-		for _, h := range hs {
-			if len(out) >= limit {
-				return
-			}
-			if !seen[h.SessionID] {
-				seen[h.SessionID] = true
-				out = append(out, h)
-			}
-		}
-	}
-	add(hits)
-	// The source session always matches every one of its own top terms, so
-	// Search's any-term fallback (which runs only on zero AND hits) never fires
-	// here, and a session whose six terms co-occur nowhere else got nothing.
-	// Keep the all-terms hits first, then fill the remaining slots from any term.
-	if terms := ftsTerms(query); len(out) < limit && len(terms) > 1 {
-		more, err := ix.searchAny(terms, SearchOpts{Limit: limit + len(seen)})
-		if err != nil {
-			return nil, err
-		}
-		add(more)
-	}
-	return out, nil
-}
-
-// openingTexts returns the head text of a session's first n messages.
-//
-// It reads through msg_ranges, because joining messages_fts on its UNINDEXED
-// session_pk scans every row in the table — 9s on a 1.1M-row index, for six
-// rows. Rows of one session go in in idx order, so rowid order is message order.
-func (ix *Index) openingTexts(pk string, n int) ([]string, error) {
-	q := `SELECT f.text FROM msg_ranges r
-	        JOIN messages_fts f ON f.rowid BETWEEN r.lo AND r.hi
-	       WHERE r.session_pk = ? AND f.session_pk = r.session_pk AND f.text != ''
-	       ORDER BY f.rowid LIMIT ?`
-	var hasRange int
-	if err := ix.db.QueryRow(`SELECT COUNT(*) FROM msg_ranges WHERE session_pk = ?`, pk).Scan(&hasRange); err != nil {
-		return nil, err
-	}
-	if hasRange == 0 { // pre-v5 session: no range recorded, scan instead
-		q = `SELECT text FROM messages_fts WHERE session_pk = ? AND text != ''
-		      ORDER BY rowid LIMIT ?`
-	}
-	rows, err := ix.db.Query(q, pk, n)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []string
-	for rows.Next() {
-		var s string
-		if err := rows.Scan(&s); err != nil {
-			return nil, err
-		}
-		out = append(out, s)
-	}
-	return out, rows.Err()
-}
-
-func topTerms(text string, n int) string {
-	freq := map[string]int{}
-	for _, raw := range strings.FieldsFunc(text, func(r rune) bool {
-		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9')
-	}) {
-		w := strings.ToLower(raw)
-		if len(w) < 4 || isStopWord(w) {
-			continue
-		}
-		freq[w]++
-	}
-	type kv struct {
-		k string
-		v int
-	}
-	pairs := make([]kv, 0, len(freq))
-	for k, v := range freq {
-		pairs = append(pairs, kv{k, v})
-	}
-
-	sort.Slice(pairs, func(i, j int) bool {
-		if pairs[i].v != pairs[j].v {
-			return pairs[i].v > pairs[j].v
-		}
-		return pairs[i].k < pairs[j].k
-	})
-	out := make([]string, 0, n)
-	for _, p := range pairs {
-		out = append(out, p.k)
-		if len(out) >= n {
-			break
-		}
-	}
-	return strings.Join(out, " ")
-}
-
-var stopWords = map[string]bool{
-	"this": true, "that": true, "with": true, "from": true, "have": true,
-	"will": true, "would": true, "should": true, "could": true, "been": true,
-	"were": true, "what": true, "when": true, "where": true, "which": true,
-	"there": true, "their": true, "them": true, "they": true, "your": true,
-	"into": true, "than": true, "then": true, "more": true, "some": true,
-	"like": true, "just": true, "only": true, "also": true, "user": true,
-	"used": true, "using": true, "code": true, "make": true, "want": true,
-	"need": true, "tool": true,
-}
-
-func isStopWord(w string) bool { return stopWords[w] }
-
 func (ix *Index) Close() error { return ix.db.Close() }
 
 func (ix *Index) LookupSession(id string) (*Session, error) {
@@ -2088,133 +1967,9 @@ func (ix *Index) idsWithPrefix(prefix string, limit int) []string {
 
 // ─── Tags ─────────────────────────────────────────────────────────────────
 //
-// Tags are durable user/agent state, decoupled from the disposable FTS index:
-// AddTags/RemoveTags write session_tags, which ingest never rebuilds. A tagged
-// session keeps its tags across `recall index --full`.
-
-type TagCount struct {
-	Tag   string `json:"tag"`
-	Count int    `json:"count"`
-}
-
-// sessionExists reports whether a session id is present in the index. Tagging a
-// non-indexed id is almost always a typo, so callers reject it up front.
-func (ix *Index) sessionExists(id string) (bool, error) {
-	var n int
-	if err := ix.db.QueryRow(`SELECT 1 FROM sessions WHERE id = ? LIMIT 1`, id).Scan(&n); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return false, nil
-		}
-		return false, err
-	}
-	return true, nil
-}
-
-// AddTags attaches one or more tags to a session. Tags are normalised (trimmed,
-// lower-cased); duplicates and blanks are skipped. Returns how many new tags
-// were stored (already-present tags don't count). Errors if the session is not
-// indexed.
-func (ix *Index) AddTags(sessionID string, tags []string) (int, error) {
-	ok, err := ix.sessionExists(sessionID)
-	if err != nil {
-		return 0, err
-	}
-	if !ok {
-		return 0, fmt.Errorf("session %q is not indexed (run `recall index`?)", sessionID)
-	}
-	tx, err := ix.db.Begin()
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-	stmt, err := tx.Prepare(`INSERT OR IGNORE INTO session_tags(session_id, tag, created_at) VALUES(?,?,?)`)
-	if err != nil {
-		return 0, err
-	}
-	defer stmt.Close()
-	now := time.Now().UnixMilli()
-	added := 0
-	for _, raw := range tags {
-		tag := normalizeTag(raw)
-		if tag == "" {
-			continue
-		}
-		res, err := stmt.Exec(sessionID, tag, now)
-		if err != nil {
-			return 0, err
-		}
-		if n, _ := res.RowsAffected(); n > 0 {
-			added++
-		}
-	}
-	return added, tx.Commit()
-}
-
-// RemoveTags detaches tags from a session. Returns how many rows were removed.
-func (ix *Index) RemoveTags(sessionID string, tags []string) (int, error) {
-	tx, err := ix.db.Begin()
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-	stmt, err := tx.Prepare(`DELETE FROM session_tags WHERE session_id = ? AND tag = ?`)
-	if err != nil {
-		return 0, err
-	}
-	defer stmt.Close()
-	removed := 0
-	for _, raw := range tags {
-		tag := normalizeTag(raw)
-		if tag == "" {
-			continue
-		}
-		res, err := stmt.Exec(sessionID, tag)
-		if err != nil {
-			return 0, err
-		}
-		if n, _ := res.RowsAffected(); n > 0 {
-			removed++
-		}
-	}
-	return removed, tx.Commit()
-}
-
-// SessionTags returns the tags on one session, alphabetically.
-func (ix *Index) SessionTags(sessionID string) ([]string, error) {
-	rows, err := ix.db.Query(`SELECT tag FROM session_tags WHERE session_id = ? ORDER BY tag`, sessionID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []string
-	for rows.Next() {
-		var t string
-		if err := rows.Scan(&t); err != nil {
-			return nil, err
-		}
-		out = append(out, t)
-	}
-	return out, rows.Err()
-}
-
-// AllTags returns every tag with its session count, most-used first.
-func (ix *Index) AllTags() ([]TagCount, error) {
-	rows, err := ix.db.Query(`SELECT tag, COUNT(*) FROM session_tags
-		GROUP BY tag ORDER BY 2 DESC, 1 ASC`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []TagCount
-	for rows.Next() {
-		var tc TagCount
-		if err := rows.Scan(&tc.Tag, &tc.Count); err != nil {
-			return nil, err
-		}
-		out = append(out, tc)
-	}
-	return out, rows.Err()
-}
+// Tags are durable state in session_tags, which ingest never rebuilds, so a
+// tagged session keeps its tags across `recall index --full`. v0.13.0 removed
+// the `tag` command; tags written before it still filter through --tag.
 
 // normalizeTag canonicalises a tag: trimmed, lower-cased, inner whitespace
 // collapsed to single dashes so `Deploy RCA` and `deploy-rca` are one tag.
