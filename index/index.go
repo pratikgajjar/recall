@@ -516,6 +516,13 @@ func (d *ftsDropper) forgetRanges(pk string) error {
 }
 
 func (ix *Index) IngestBatch(ctx context.Context, source string, sessions []Session, msgs []Message) error {
+	return ix.IngestWithMeta(ctx, source, sessions, msgs, nil)
+}
+
+// IngestWithMeta is IngestBatch that also sets meta keys in the same
+// transaction: a caller's cursor into its source (Sova keeps one per stored
+// session) then never runs ahead of, or behind, the rows it describes.
+func (ix *Index) IngestWithMeta(ctx context.Context, source string, sessions []Session, msgs []Message, meta map[string]string) error {
 	tx, err := ix.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -749,6 +756,11 @@ func (ix *Index) IngestBatch(ctx context.Context, source string, sessions []Sess
 	}
 	if err := addStale(ctx, tx, dropper.deleted); err != nil {
 		return err
+	}
+	for k, v := range meta {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, k, v); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -1232,6 +1244,34 @@ func humanPages(n int64) string {
 func (ix *Index) SetMeta(k, v string) error {
 	_, err := ix.db.Exec(`INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, k, v)
 	return err
+}
+
+// MetaPrefix is every meta key that starts with prefix, the prefix cut off.
+func (ix *Index) MetaPrefix(prefix string) (map[string]string, error) {
+	rows, err := ix.db.Query(`SELECT k, v FROM meta WHERE k >= ? AND k < ?`, prefix, prefix+"\uffff")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return nil, err
+		}
+		out[strings.TrimPrefix(k, prefix)] = v
+	}
+	return out, rows.Err()
+}
+
+// DeleteMeta removes meta keys.
+func (ix *Index) DeleteMeta(keys ...string) error {
+	for _, k := range keys {
+		if _, err := ix.db.Exec(`DELETE FROM meta WHERE k = ?`, k); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (ix *Index) GetMeta(k string) string {
