@@ -1,47 +1,56 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
-	"time"
+
+	"github.com/pratikgajjar/recall/index"
 )
 
-// fakeSova serves Sova's two loopback routes over sessions held in memory.
+// fakeSova serves Sova's GET /search over its own index (package index, as
+// Sova keeps it) and POST /kv/session over the entries it holds.
 type fakeSova struct {
 	mu       sync.Mutex
 	sessions map[string][]string
-	froms    []int64 // every /kv/session "from", in order
+	ix       *Index
 	down     bool
+	excluded []string // every exclude /search was sent
 	srv      *httptest.Server
 }
 
 func newFakeSova(t *testing.T) *fakeSova {
-	f := &fakeSova{sessions: map[string][]string{}}
+	ix, err := index.Open(filepath.Join(t.TempDir(), "sova.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ix.Close() })
+	f := &fakeSova{sessions: map[string][]string{}, ix: ix}
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /kv/sessions", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /search", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		if f.down {
 			http.Error(w, "down", http.StatusServiceUnavailable)
 			return
 		}
-		out := []storedCount{}
-		for id, es := range f.sessions {
-			var e struct {
-				Timestamp string `json:"timestamp"`
-			}
-			_ = json.Unmarshal([]byte(es[len(es)-1]), &e)
-			at, _ := time.Parse(time.RFC3339Nano, e.Timestamp)
-			out = append(out, storedCount{Session: id, Entries: int64(len(es)), At: at.UnixMilli()})
+		q := r.URL.Query()
+		f.excluded = append(f.excluded, q.Get("exclude"))
+		limit, _ := strconv.Atoi(q.Get("limit"))
+		hits, err := f.ix.Search(q.Get("q"), SearchOpts{SessionID: q.Get("session"), ExcludeSession: q.Get("exclude"), Limit: limit})
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"sessions": out})
+		_ = json.NewEncoder(w).Encode(map[string]any{"hits": hits})
 	})
 	mux.HandleFunc("POST /kv/session", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
@@ -52,14 +61,9 @@ func newFakeSova(t *testing.T) *fakeSova {
 		_ = json.NewDecoder(r.Body).Decode(&in)
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		if f.down {
-			http.Error(w, "down", http.StatusServiceUnavailable)
-			return
-		}
 		es, ok := f.sessions[in.Session]
 		out := storedPage{Stored: ok, Next: in.From, Entries: []string{}}
 		if ok && in.From < int64(len(es)) {
-			f.froms = append(f.froms, in.From)
 			end := int64(len(es))
 			if in.Max > 0 && in.From+in.Max < end {
 				end = in.From + in.Max
@@ -74,209 +78,160 @@ func newFakeSova(t *testing.T) *fakeSova {
 	return f
 }
 
-func (f *fakeSova) set(id string, lines ...string) {
-	f.mu.Lock()
-	f.sessions[id] = append([]string(nil), lines...)
-	f.mu.Unlock()
-}
-
-func (f *fakeSova) add(id string, lines ...string) {
-	f.mu.Lock()
-	f.sessions[id] = append(f.sessions[id], lines...)
-	f.mu.Unlock()
-}
-
-func (f *fakeSova) store() *sovaStore {
-	return &sovaStore{URL: f.srv.URL, Client: f.srv.Client()}
-}
-
-func ingest(t *testing.T, ix *Index, ad *PiAdapter, prev string) (string, []Session, error) {
+// keep stores a pi session in Sova and indexes it there.
+func (f *fakeSova) keep(t *testing.T, id string, lines ...string) {
 	t.Helper()
-	s, m, next, err := ad.Scan(context.Background(), prev)
-	if ierr := ix.IngestBatch(context.Background(), "pi", s, m); ierr != nil {
-		t.Fatal(ierr)
+	p := index.PiParser{Truncate: true}
+	var msgs []Message
+	for _, l := range lines {
+		if m, ok := p.Entry([]byte(l)); ok {
+			m.SourceID = id
+			msgs = append(msgs, m)
+		}
 	}
-	return next, s, err
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sessions[id] = lines
+	if err := f.ix.IngestBatch(context.Background(), "pi", []Session{p.Session(id, len(msgs))}, msgs); err != nil {
+		t.Fatal(err)
+	}
 }
 
-func findIn(t *testing.T, ix *Index, q string) int {
+// localIndex is recall's own index holding a Codex session.
+func localIndex(t *testing.T, text string) *Index {
 	t.Helper()
-	res, err := ix.Search(q, SearchOpts{Limit: 50})
-	if err != nil {
+	ix := newTestIndex(t)
+	s := []Session{{Source: "codex", SourceID: "cx1", Title: "codex work", StartedAt: 1797700000000, MsgCount: 1}}
+	m := []Message{{SourceID: "cx1", Idx: 0, Role: "user", TS: 1797700000000, Text: text}}
+	if err := ix.IngestBatch(context.Background(), "codex", s, m); err != nil {
 		t.Fatal(err)
 	}
-	return len(res)
+	return ix
 }
 
-// A session Sova keeps is found as its run writes it, from the store: not
-// from the snapshot Sova leaves when the run ends, and not repeated.
-func TestStoredSessionIndexedWhileItRuns(t *testing.T) {
-	root, subs := t.TempDir(), t.TempDir()
-	copies := filepath.Join(subs, "sova-store")
+const storedID = "01a2956d-cd5e-7fb1-ad8d-3b90f2ce9597"
+
+// find ranks Sova's pi hits and the local index's as one list, leaves out
+// the caller in both, and reaches inside a stored session with --in.
+func TestFindMergesSovasHits(t *testing.T) {
 	sova := newFakeSova(t)
-	const id = "01a2956d-cd5e-7fb1-ad8d-3b90f2ce9597"
-	head := piSession(id, "/work/web", "2026-12-20T21:48:52Z")
-	sova.set(id, head, piMsg("user", "alpha bravo", "2026-12-20T21:49:00Z"))
-	// A stale snapshot, as Sova wrote it at an earlier run's end.
-	writeLines(t, filepath.Join(copies, "2026-12-20T21-48-52-000Z_"+id+".jsonl"), head, piMsg("user", "alpha bravo", "2026-12-20T21:49:00Z"))
-	ad := &PiAdapter{Root: root, More: []string{subs}, Store: sova.store(), Copies: copies}
-	ix := newTestIndex(t)
+	sova.keep(t, storedID, piSession(storedID, "/work/web", "2026-12-20T21:48:52Z"),
+		piMsg("user", "the walrus deploy broke", "2026-12-20T21:49:00Z"),
+		piMsg("assistant", "walrus fixed with a retry", "2026-12-20T21:50:00Z"))
+	sova.keep(t, "caller", piSession("caller", "/work", "2026-12-20T22:00:00Z"), piMsg("user", "walrus walrus walrus", "2026-12-20T22:00:01Z"))
+	t.Setenv("RECALL_SOVA_URL", sova.srv.URL)
+	s := newSearcher(localIndex(t, "walrus in codex"))
 
-	ck, _, err := ingest(t, ix, ad, "")
+	hits, err := s.Search("walrus", SearchOpts{Limit: 10, ExcludeSession: "pi:caller"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := sessionMsgCount(t, ix, "pi:"+id); n != 1 {
-		t.Fatalf("msg_count = %d, want 1 (the snapshot is not read too)", n)
+	got := map[string]bool{}
+	for _, h := range hits {
+		got[h.SessionID] = true
 	}
-	// The run writes on; only the store has it.
-	sova.add(id, piMsg("assistant", "zulu marker from the live run", "2026-12-20T22:10:00Z"))
-	ck, ss, err := ingest(t, ix, ad, ck)
-	if err != nil {
-		t.Fatal(err)
+	if len(hits) != 2 || !got["pi:"+storedID] || !got["codex:cx1"] {
+		t.Fatalf("hits = %+v, want the stored pi session and the codex one", hits)
 	}
-	if len(ss) != 1 || !ss[0].Append {
-		t.Fatalf("want one appended session, got %+v", ss)
+	if last := sova.excluded[len(sova.excluded)-1]; last != "pi:caller" {
+		t.Errorf("Sova was sent exclude=%q, want pi:caller", last)
 	}
-	if findIn(t, ix, "zulu marker") != 1 {
-		t.Fatal("the live run's message is not findable")
+	// Inside a stored session: every matching message, from Sova only.
+	in, err := s.Search("walrus", SearchOpts{SessionID: "pi:" + storedID, Limit: 10})
+	if err != nil || len(in) != 2 || in[0].SessionID != "pi:"+storedID {
+		t.Fatalf("--in stored: %+v, %v", in, err)
 	}
-	if got := sova.froms[len(sova.froms)-1]; got != 2 {
-		t.Fatalf("read from entry %d, want 2 (only what was added)", got)
-	}
-	if d := dupIdxRows(t, ix); d != 0 {
-		t.Fatalf("%d duplicate rows", d)
-	}
-	// Nothing new: nothing read.
-	n := len(sova.froms)
-	if _, ss, err = ingest(t, ix, ad, ck); err != nil || len(ss) != 0 || len(sova.froms) != n {
-		t.Fatalf("unchanged pass: %d sessions, %d reads, %v", len(ss), len(sova.froms)-n, err)
-	}
-
-	// show reads the store; open resumes it with sova open.
-	msgs, err := ad.Fetch(context.Background(), id)
-	if err != nil || len(msgs) != 2 || !strings.Contains(msgs[1].Text, "zulu marker") {
-		t.Fatalf("Fetch = %d msgs, %v", len(msgs), err)
-	}
-	if got := ad.OpenURL(id); got != "sova open "+id {
-		t.Fatalf("OpenURL = %q", got)
+	if len(s.notes) != 0 {
+		t.Errorf("notes: %v", s.notes)
 	}
 }
 
-// Moving to the store reads only what came after the snapshot recall had
-// already indexed in full, so the first pass is not a reindex of every
-// session; Sova going away keeps every row and says so.
-func TestSnapshotSeedsAndSovaDown(t *testing.T) {
-	root, subs := t.TempDir(), t.TempDir()
-	copies := filepath.Join(subs, "sova-store")
+// With Sova down, find still answers from the local index and says what it
+// could not search.
+func TestFindWithSovaDownSaysSo(t *testing.T) {
 	sova := newFakeSova(t)
-	const id = "01a28104-cc90-74bb-846c-5e4026763e2f"
-	lines := []string{
-		piSession(id, "/work/web", "2026-12-16T22:41:45Z"),
-		piMsg("user", "india juliet", "2026-12-16T22:41:46Z"),
-		piMsg("assistant", "kilo lima", "2026-12-16T22:41:50Z"),
-	}
-	copyPath := filepath.Join(copies, "2026-12-16T22-41-45-987Z_"+id+".jsonl")
-	writeLines(t, copyPath, lines...)
-	ix := newTestIndex(t)
-	// recall before the store route: snapshots only.
-	ck, _, err := ingest(t, ix, &PiAdapter{Root: root, More: []string{subs}}, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	sova.set(id, append(lines, piMsg("user", "mike november", "2026-12-20T07:00:00Z"))...)
-	ad := &PiAdapter{Root: root, More: []string{subs}, Store: sova.store(), Copies: copies}
-	ck, ss, err := ingest(t, ix, ad, ck)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(sova.froms) != 1 || sova.froms[0] != 3 || len(ss) != 1 || !ss[0].Append {
-		t.Fatalf("reads from %v, sessions %+v: want one append from entry 3", sova.froms, ss)
-	}
-	if n := sessionMsgCount(t, ix, "pi:"+id); n != 3 || dupIdxRows(t, ix) != 0 {
-		t.Fatalf("msg_count = %d, dups %d", n, dupIdxRows(t, ix))
-	}
-
-	// Sova stops answering: rows stay, the pass says it, and nothing that was
-	// read from the store is forgotten.
-	sova.mu.Lock()
 	sova.down = true
-	sova.mu.Unlock()
-	ck2, _, err := ingest(t, ix, ad, ck)
-	if err == nil || !strings.Contains(err.Error(), "did not answer") {
-		t.Fatalf("want a store error, got %v", err)
+	t.Setenv("RECALL_SOVA_URL", sova.srv.URL)
+	s := newSearcher(localIndex(t, "walrus in codex"))
+	hits, err := s.Search("walrus", SearchOpts{Limit: 10})
+	if err != nil || len(hits) != 1 || hits[0].SessionID != "codex:cx1" {
+		t.Fatalf("hits = %+v, %v", hits, err)
 	}
-	if findIn(t, ix, "mike november") != 1 {
-		t.Fatal("a stored message was dropped while Sova was down")
+	if len(s.notes) != 1 || !strings.Contains(s.notes[0], "Sova did not answer") {
+		t.Fatalf("notes = %v", s.notes)
 	}
-	if !strings.Contains(ck2, storeCkptPrefix+id) {
-		t.Fatal("the stored checkpoint was dropped while Sova was down")
-	}
-	// The snapshot catches up meanwhile (a run ended): it replaces the
-	// session's rows rather than appending at its old offset.
-	appendLines(t, copyPath, piMsg("user", "mike november", "2026-12-20T07:00:00Z"), piMsg("assistant", "oscar papa", "2026-12-20T07:01:00Z"))
-	ck3, ss, _ := ingest(t, ix, ad, ck2)
-	if len(ss) != 1 || ss[0].Append {
-		t.Fatalf("snapshot while down: want one whole session, got %+v", ss)
-	}
-	if n := sessionMsgCount(t, ix, "pi:"+id); n != 4 || dupIdxRows(t, ix) != 0 {
-		t.Fatalf("msg_count = %d, dups %d", n, dupIdxRows(t, ix))
-	}
-	// Back up: the store is read whole once more and agrees.
-	sova.mu.Lock()
-	sova.down = false
-	sova.mu.Unlock()
-	sova.add(id, piMsg("assistant", "oscar papa", "2026-12-20T07:01:00Z"), piMsg("user", "quebec romeo", "2026-12-20T08:00:00Z"))
-	if _, _, err := ingest(t, ix, ad, ck3); err != nil {
-		t.Fatal(err)
-	}
-	if n := sessionMsgCount(t, ix, "pi:"+id); n != 5 || dupIdxRows(t, ix) != 0 || findIn(t, ix, "quebec romeo") != 1 {
-		t.Fatalf("after Sova is back: msg_count = %d, dups %d", n, dupIdxRows(t, ix))
+	// A source other than pi never asks Sova.
+	s.notes = nil
+	if _, err := s.Search("walrus", SearchOpts{Source: "codex", Limit: 10}); err != nil || len(s.notes) != 0 {
+		t.Fatalf("codex-only search asked Sova: %v %v", s.notes, err)
 	}
 }
 
-// A session that goes back to a file (sova open --file) is read from that
-// file whole, once Sova no longer lists it.
-func TestSessionBackOnFileReplacesStoreRows(t *testing.T) {
+// show reads a session Sova keeps from its store; recall's index never had
+// it.
+func TestShowReadsAStoredSession(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	sova := newFakeSova(t)
+	sova.keep(t, storedID, piSession(storedID, "/work/web", "2026-12-20T21:48:52Z"),
+		piMsg("user", "the walrus deploy broke", "2026-12-20T21:49:00Z"),
+		piMsg("assistant", "walrus fixed with a retry", "2026-12-20T21:50:00Z"))
+	t.Setenv("RECALL_SOVA_URL", sova.srv.URL)
+	ix := localIndex(t, "nothing")
+	var b bytes.Buffer
+	if err := printTranscriptTo(context.Background(), &b, ix, "pi:"+storedID, false, transcriptOpts{Range: "0:2"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"# the walrus deploy broke", "project=/work/web", "## 1 assistant", "walrus fixed with a retry"} {
+		if !strings.Contains(b.String(), want) {
+			t.Errorf("show lacks %q:\n%s", want, b.String())
+		}
+	}
+	if s, err := lookupSession(ix, "pi:nope-0000"); err == nil {
+		t.Errorf("unknown session found: %+v", s)
+	}
+}
+
+// recall indexes only pi sessions still on files: never the copies an older
+// Sova wrote of the sessions it keeps.
+func TestPiIndexesFilesNotCopies(t *testing.T) {
 	root, subs := t.TempDir(), t.TempDir()
 	copies := filepath.Join(subs, "sova-store")
-	sova := newFakeSova(t)
-	const id = "01a290ba-00db-7c4d-9708-24e38c1aa857"
-	lines := []string{
-		piSession(id, "/work/web", "2026-12-19T23:54:00Z"),
-		piMsg("user", "sierra tango", "2026-12-19T23:54:01Z"),
-		piMsg("assistant", "uniform victor", "2026-12-19T23:54:02Z"),
-	}
-	sova.set(id, lines...)
-	ad := &PiAdapter{Root: root, More: []string{subs}, Store: sova.store(), Copies: copies}
-	ix := newTestIndex(t)
-	ck, _, err := ingest(t, ix, ad, "")
+	writeLines(t, piPath(root, "loose"), piSession("loose", "/w", "2026-12-20T10:00:00Z"), piMsg("user", "a loose file", "2026-12-20T10:00:01Z"))
+	writeLines(t, filepath.Join(copies, "2026-12-20T10-00-00-000Z_"+storedID+".jsonl"),
+		piSession(storedID, "/w", "2026-12-20T10:00:00Z"), piMsg("user", "a stored copy", "2026-12-20T10:00:01Z"))
+	ss, _, _, err := (&PiAdapter{Root: root, More: []string{subs}, Skip: copies}).Scan(context.Background(), "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	sova.mu.Lock()
-	delete(sova.sessions, id)
-	sova.mu.Unlock()
-	writeLines(t, filepath.Join(root, "-work-web", "2026-12-19T23-54-00-027Z_"+id+".jsonl"),
-		append(lines, piMsg("user", "whiskey xray", "2026-12-20T09:00:00Z"))...)
-	if _, ss, err := ingest(t, ix, ad, ck); err != nil || len(ss) != 1 || ss[0].Append {
-		t.Fatalf("want one whole session from the file, got %+v, %v", ss, err)
+	if len(ss) != 1 || ss[0].SourceID != "loose" {
+		t.Fatalf("indexed %+v, want only the loose file", ss)
 	}
-	if n := sessionMsgCount(t, ix, "pi:"+id); n != 3 || dupIdxRows(t, ix) != 0 {
-		t.Fatalf("msg_count = %d, dups %d", n, dupIdxRows(t, ix))
-	}
-	if got := ad.OpenURL(id); !strings.HasSuffix(got, "_"+id+".jsonl") {
-		t.Fatalf("OpenURL = %q, want the file", got)
+	if _, err := os.Stat(copies); err != nil {
+		t.Fatal(err)
 	}
 }
 
-// No Sova on the machine, no snapshots: files only, and nothing to report.
-func TestNoSovaIsQuiet(t *testing.T) {
-	root := t.TempDir()
-	writeLines(t, piPath(root, "sess-1"), piSession("sess-1", "/w", "2026-05-03T08:00:00Z"), piMsg("user", "hello", "2026-05-03T08:00:01Z"))
-	ad := &PiAdapter{Root: root, Store: &sovaStore{URL: "http://127.0.0.1:1", Client: http.DefaultClient}, Copies: filepath.Join(root, "nope")}
-	if _, ms, _, err := ad.Scan(context.Background(), ""); err != nil || len(ms) != 1 {
-		t.Fatalf("%d msgs, %v", len(ms), err)
+// An index that held stored pi sessions drops them, once, and keeps Codex:
+// with Sova down, nothing of Codex goes and no pi row is left to go stale.
+func TestIndexLeavesPiToSova(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ix := localIndex(t, "walrus in codex")
+	s := []Session{{SourceID: storedID, Title: "stored", StartedAt: 1, MsgCount: 1}}
+	m := []Message{{SourceID: storedID, Idx: 0, Role: "user", TS: 1, Text: "walrus in pi"}}
+	if err := ix.IngestBatch(context.Background(), "pi", s, m); err != nil {
+		t.Fatal(err)
 	}
-	_ = os.Remove(root)
+	if err := ix.IngestBatch(context.Background(), "claude", []Session{{SourceID: "c1", Title: "c", StartedAt: 1, MsgCount: 1}},
+		[]Message{{SourceID: "c1", Idx: 0, Role: "user", TS: 1, Text: "walrus in claude"}}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := leaveToSova(context.Background(), ix); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hits, err := ix.Search("walrus", SearchOpts{Limit: 10})
+	if err != nil || len(hits) != 1 || hits[0].SessionID != "codex:cx1" {
+		t.Fatalf("after leaving pi to Sova: %+v, %v", hits, err)
+	}
 }

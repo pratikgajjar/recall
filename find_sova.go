@@ -1,0 +1,177 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+)
+
+// searcher answers find over two indexes: the local one (Codex, memory,
+// notes, pi sessions still on files) and Sova's, which holds the pi sessions
+// it keeps and indexes them as they are written.
+type searcher struct {
+	ix   *Index
+	sova *sovaStore
+	// notes are said once, after the hits: what was not searched.
+	notes []string
+}
+
+func newSearcher(ix *Index) *searcher { return &searcher{ix: ix, sova: newSovaStore()} }
+
+func (s *searcher) note(format string, args ...any) {
+	n := fmt.Sprintf(format, args...)
+	for _, have := range s.notes {
+		if have == n {
+			return
+		}
+	}
+	s.notes = append(s.notes, n)
+}
+
+// asksSova reports whether a search reaches sessions Sova keeps.
+func (s *searcher) asksSova(opts SearchOpts) bool {
+	if s.sova == nil || len(opts.Tags) > 0 || opts.Source != "" && opts.Source != "pi" {
+		return false
+	}
+	if opts.SessionID == "" {
+		return true
+	}
+	if !strings.HasPrefix(opts.SessionID, "pi:") {
+		return false
+	}
+	_, err := s.ix.LookupSession(opts.SessionID)
+	return err != nil // a pi session recall has from a file is searched here
+}
+
+// asksLocal reports whether the local index can hold a hit.
+func (s *searcher) asksLocal(opts SearchOpts) bool {
+	if opts.SessionID == "" {
+		return true
+	}
+	_, err := s.ix.LookupSession(opts.SessionID)
+	return err == nil
+}
+
+func (s *searcher) Search(query string, opts SearchOpts) ([]Hit, error) {
+	var local []Hit
+	if s.asksLocal(opts) {
+		var err error
+		if local, err = s.ix.Search(query, opts); err != nil {
+			return nil, err
+		}
+	}
+	if !s.asksSova(opts) {
+		return local, nil
+	}
+	res, err := s.sova.search(context.Background(), query, opts)
+	if err != nil {
+		s.note("// pi sessions Sova keeps were not searched: Sova did not answer at %s (%v)", s.sova.URL, err)
+		return local, nil
+	}
+	if b := res.Building; b != nil {
+		s.note("// Sova's session index is being built (%d of %d sessions read): older pi sessions may be missing", b.Read, b.Sessions)
+	}
+	return mergeHits(local, res.Hits, query, opts), nil
+}
+
+// mergeHits ranks two indexes' hits as one: by bm25 with the same recency
+// tiebreak each index applies, one hit per session (per message inside
+// one), at most opts.Limit. An empty query lists newest first.
+func mergeHits(a, b []Hit, query string, opts SearchOpts) []Hit {
+	key := func(h Hit) string {
+		if opts.SessionID != "" {
+			return fmt.Sprintf("%s#%d", h.SessionID, h.MsgIdx)
+		}
+		return h.SessionID
+	}
+	best := map[string]int{}
+	var out []Hit
+	for _, h := range append(append([]Hit{}, a...), b...) {
+		k := key(h)
+		if i, ok := best[k]; ok {
+			if h.Rank < out[i].Rank {
+				out[i] = h
+			}
+			continue
+		}
+		best[k] = len(out)
+		out = append(out, h)
+	}
+	score := func(h Hit) float64 { return h.Rank - float64(h.StartedAt)/1e13 }
+	sort.SliceStable(out, func(i, j int) bool {
+		if strings.TrimSpace(query) == "" {
+			return out[i].StartedAt > out[j].StartedAt
+		}
+		return score(out[i]) < score(out[j])
+	})
+	limit := opts.Limit
+	if limit <= 0 {
+		limit = 30
+	}
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
+
+// lookupSession finds a session in the local index, else among the pi
+// sessions Sova keeps: those are read from its store (piSession).
+func lookupSession(ix *Index, id string) (*Session, error) {
+	s, err := ix.LookupSession(id)
+	if err == nil {
+		return s, nil
+	}
+	sid, ok := strings.CutPrefix(id, "pi:")
+	if !ok && len(id) == 36 && strings.Count(id, "-") == 4 {
+		sid, ok = id, true
+	}
+	if ok {
+		if st := newSovaStore(); st.stored(context.Background(), sid) {
+			return &Session{Source: "pi", SourceID: sid}, nil
+		}
+	}
+	return nil, err
+}
+
+// metaLeftToSova marks an index whose stored pi sessions were left to Sova.
+const metaLeftToSova = "left_to_sova"
+
+// leaveToSova drops, once, the rows recall no longer keeps: pi sessions
+// (Sova indexes the ones it keeps; the files left are read again), and
+// Claude Code and Cursor, no longer default sources, unless a plugin of
+// theirs indexes them.
+func leaveToSova(ctx context.Context, ix *Index) error {
+	if ix.GetMeta(metaLeftToSova) != "" {
+		return nil
+	}
+	t0 := time.Now()
+	installed := map[string]bool{}
+	for _, a := range defaultAdapters() {
+		installed[a.ID()] = true
+	}
+	counts, err := ix.Counts()
+	if err != nil {
+		return err
+	}
+	var keep, dropped []string
+	for src, n := range counts {
+		switch {
+		case src == "pi", (src == "claude" || src == "cursor" || src == "cursor-agent") && !installed[src]:
+			dropped = append(dropped, fmt.Sprintf("%s %d", src, n))
+		default:
+			keep = append(keep, src)
+		}
+	}
+	if len(dropped) > 0 {
+		sort.Strings(dropped)
+		// An empty keep list would keep nothing: name one that is not there.
+		if _, err := ix.Retain(ctx, append(keep, "")); err != nil {
+			return fmt.Errorf("leave pi sessions to Sova: %w", err)
+		}
+		fmt.Printf("  dropped %s sessions in %s: find asks Sova for the pi sessions it keeps\n",
+			strings.Join(dropped, ", "), time.Since(t0).Round(time.Second))
+	}
+	return ix.SetMeta(metaLeftToSova, "1")
+}
