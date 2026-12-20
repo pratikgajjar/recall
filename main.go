@@ -231,7 +231,9 @@ func defaultAdapters() []Adapter {
 		&ClaudeAdapter{Root: filepath.Join(home, ".claude", "projects")},
 		&CodexAdapter{Root: filepath.Join(home, ".codex", "sessions")},
 		&PiAdapter{Root: filepath.Join(home, ".pi", "agent", "sessions"),
-			More: []string{filepath.Join(home, ".pi", "agent", "subagents")}},
+			More:   []string{filepath.Join(home, ".pi", "agent", "subagents")},
+			Store:  newSovaStore(),
+			Copies: filepath.Join(home, ".pi", "agent", "subagents", "sova-store")},
 		&CursorAgentAdapter{Root: filepath.Join(home, ".cursor", "projects")},
 	}
 	// User-supplied Lua plugins extend the set without recompiling: each defines
