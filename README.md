@@ -4,6 +4,11 @@ Search your AI chat history from the terminal. recall reads the history of
 pi and Codex (Claude Code, Cursor and Cursor Agent through plugins), and finds
 a past conversation in milliseconds.
 
+Why: each coding agent keeps its own history in its own format, and searches
+only that, if at all. "How did we fix that flaky test?" can be in any of them.
+On a laptop with 6,060 sessions, `recall find` searches all of them in 38 ms
+(median).
+
 ![A pi agent uses recall to find how a flaky test was fixed in an earlier session, then answers](packages/pi-recall/assets/demo.png)
 
 _Above: a real pi session. The agent searches the project's history with
@@ -56,6 +61,47 @@ recall find "flaky checkout test" # search
 One search covers all sources. Each hit shows the source, the project, the
 session id and the matched text. `--context N` also shows the N messages
 around each hit.
+
+### Try it on a demo history
+
+This runs on a synthetic history (three pi sessions, two Codex sessions, one
+Claude Code session) in a scratch home, so your own history and index are not
+touched:
+
+```bash
+git clone https://github.com/pratikgajjar/recall && cd recall
+python3 scripts/demo/corpus.py /tmp/recall-demo
+export HOME=/tmp/recall-demo
+recall plugin install claude
+recall index
+recall find "flaky checkout test" --limit 3
+```
+
+Output (recall 0.14.0):
+
+```
+installed claude → /tmp/recall-demo/.recall/plugins/claude.lua
+  codex        2 sessions        4 messages  6ms
+  pi           3 sessions       14 messages  2ms
+  claude       1 sessions        2 messages  1ms
+indexed 6 sessions in 21ms → /tmp/recall-demo/.recall/index.sqlite
+2026-12-12 17:00  pi      ~/code/shop-api           The checkout test fails about one run in twenty on CI. Find…
+    id=pi:d55c7672-c4c7-5f18-9158-6150809d66b4  msg=-1  role=title
+    [The «checkout» «test» fails about one run in twenty on CI. Find…]
+
+2026-12-08 14:00  claude  ~/code/web                The checkout button double-submits on slow networks.
+    id=claude:94b0155c-81ff-5626-99c2-75039ee9da01  msg=-1  role=title
+    [The «checkout» button double-submits on slow networks.]
+
+2026-11-27 11:02  codex   ~/code/shop-api           Stripe retries our webhook and we create duplicate orders.
+    id=codex:bef4bbbe-b710-5cc2-9f62-32aaaac885e7  msg=1  role=assistant
+    …The «checkout» flow is now idempotent for webhook retries.
+
+next: recall find "flaky checkout test" --limit 3 --before 1795777320000
+```
+
+One query found hits in pi, Claude Code and Codex. Then
+`recall show pi:d55c7672-c4c7-5f18-9158-6150809d66b4` prints that session.
 
 ## Use recall with an agent
 
@@ -188,7 +234,6 @@ All filters apply. Row limits do not apply.
 | Tool | Files | Notes |
 |---|---|---|
 | pi | `~/.pi/agent/sessions/<cwd>/*.jsonl`, `~/.pi/agent/subagents/` | Append-only JSONL. recall reads only the new lines. |
-| pi, kept by [Sova](https://github.com/pratikgajjar/sova) | Sova's store | Sova indexes these sessions as they are written. `find` asks its `GET /search` and merges the hits; `show` and `open` read `POST /kv/session`. `SOVA_URL`, default `127.0.0.1:7717`; `RECALL_SOVA_URL=off` turns it off. When Sova does not answer, `find` says so and searches the rest. |
 | Codex CLI | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` | Append-only JSONL. |
 | Claude Code (plugin) | `~/.claude/projects/<cwd>/*.jsonl` | `recall plugin install claude`. |
 | Cursor (plugin) | `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb` | `recall plugin install cursor`. SQLite, opened read-only. |
@@ -359,6 +404,38 @@ behaviour was measured, and the experiments that failed.
 The images in this README come from [`scripts/demo`](scripts/demo) and a
 synthetic history: `capture-pi.sh` records the pi session, `render.py` makes
 the screenshots, and `diagrams.py` makes the animated diagrams.
+
+## Compared with other tools
+
+These tools also search coding-agent history. The rows come from each
+project's README (December 2026), not from our own tests.
+
+| | recall | [cass](https://github.com/Dicklesworthstone/coding_agent_session_search) | [ah](https://github.com/nihen/ah) | An agent's own resume search |
+|---|---|---|---|---|
+| Sources | pi and Codex; Claude Code, Cursor, Cursor Agent and Obsidian through bundled plugins | 35 coding agents | 12 coding agents | That agent only |
+| Search | BM25 over a SQLite FTS5 index that reads only new lines | Lexical; semantic too once you download a model | Regex over the session files on each query, no index | Varies |
+| Your own data | Any source, through a sandboxed Lua plugin | Built-in connectors | A custom agent that reuses a built-in parser | No |
+| Interface | CLI, agent skill, pi extension that indexes after each turn | TUI, CLI, JSON mode for agents | CLI, fzf picker, resume | The agent's UI |
+| License | MIT | MIT with an OpenAI/Anthropic rider | MIT | n/a |
+
+To cover the most agents, or to search by meaning, use cass. recall is
+smaller: one static Go binary with keyword search, and a short Lua plugin
+makes any text source searchable.
+
+## Limits
+
+- **Keyword search only.** BM25 ranks messages that share words with the
+  query. A search for "auth bug" does not find "login failure".
+- **Fewer sources.** pi and Codex are built in. Claude Code, Cursor and Cursor
+  Agent need `recall plugin install`. Other agents need a Lua plugin.
+- **Size.** The 6,060-session index above is 1.5 GB. There, a first index or
+  `--full` run takes about 70 s.
+- **Usage numbers.** Tokens and cost show only what each tool wrote. Claude
+  Code, Cursor Agent and plugins show estimates (`~`). Codex records no cost.
+- **Platforms.** Release binaries are for macOS and Linux. Windows is not
+  built or tested.
+- **Cursor Agent** transcripts have no timestamps, so recall uses the file
+  time.
 
 ## Licence
 
