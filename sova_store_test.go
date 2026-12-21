@@ -167,6 +167,25 @@ func TestFindWithSovaDownSaysSo(t *testing.T) {
 	}
 }
 
+// With no store configured and none at the default URL (most machines),
+// find answers from the local index and adds no note.
+func TestFindWithNoStoreIsSilent(t *testing.T) {
+	t.Setenv("RECALL_SOVA_URL", "")
+	t.Setenv("SOVA_URL", "")
+	s := newSearcher(localIndex(t, "walrus in codex"))
+	s.sova.URL = "http://127.0.0.1:1" // the default URL, with nothing listening
+	if s.sova.Configured {
+		t.Fatal("store counted as configured with no env set")
+	}
+	hits, err := s.Search("walrus", SearchOpts{Limit: 10})
+	if err != nil || len(hits) != 1 || hits[0].SessionID != "codex:cx1" {
+		t.Fatalf("hits = %+v, %v", hits, err)
+	}
+	if len(s.notes) != 0 {
+		t.Fatalf("notes = %v", s.notes)
+	}
+}
+
 // show reads a session Sova keeps from its store; recall's index never had
 // it.
 func TestShowReadsAStoredSession(t *testing.T) {

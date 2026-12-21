@@ -71,6 +71,9 @@ func (s *searcher) Search(query string, opts SearchOpts) ([]Hit, error) {
 	if err != nil && opts.SessionID != "" && s.asksLocal(opts) {
 		return local, nil // a session on file, and no Sova: nothing is missing
 	}
+	if err != nil && !s.sova.Configured {
+		return local, nil // no store at the default URL: the usual case
+	}
 	if err != nil {
 		s.note("// pi sessions Sova keeps were not searched: Sova did not answer at %s (%v)", s.sova.URL, err)
 		return local, nil

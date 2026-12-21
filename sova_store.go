@@ -34,6 +34,10 @@ const storePage = 2000
 type sovaStore struct {
 	URL    string
 	Client *http.Client
+	// Configured is true when RECALL_SOVA_URL or SOVA_URL named the store.
+	// With the default URL, a store that does not answer is not an error:
+	// most machines have none, so find says nothing about it.
+	Configured bool
 }
 
 // newSovaStore is Sova on this machine: RECALL_SOVA_URL, else SOVA_URL, else
@@ -46,10 +50,11 @@ func newSovaStore() *sovaStore {
 	if u == "" {
 		u = os.Getenv("SOVA_URL")
 	}
+	configured := u != ""
 	if u == "" {
 		u = "http://127.0.0.1:7717"
 	}
-	return &sovaStore{URL: strings.TrimRight(u, "/"), Client: &http.Client{Timeout: 2 * time.Minute}}
+	return &sovaStore{URL: strings.TrimRight(u, "/"), Client: &http.Client{Timeout: 2 * time.Minute}, Configured: configured}
 }
 
 type storedPage struct {
