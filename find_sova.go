@@ -38,11 +38,10 @@ func (s *searcher) asksSova(opts SearchOpts) bool {
 	if opts.SessionID == "" {
 		return true
 	}
-	if !strings.HasPrefix(opts.SessionID, "pi:") {
-		return false
-	}
-	_, err := s.ix.LookupSession(opts.SessionID)
-	return err != nil // a pi session recall has from a file is searched here
+	// A pi session recall indexed from its file may have moved to Sova's
+	// store since (the file renamed .jsonl.stored): what it wrote after is
+	// only there. Sova answers nothing for a session it does not keep.
+	return strings.HasPrefix(opts.SessionID, "pi:")
 }
 
 // asksLocal reports whether the local index can hold a hit.
@@ -66,6 +65,9 @@ func (s *searcher) Search(query string, opts SearchOpts) ([]Hit, error) {
 		return local, nil
 	}
 	res, err := s.sova.search(context.Background(), query, opts)
+	if err != nil && opts.SessionID != "" && s.asksLocal(opts) {
+		return local, nil // a session on file, and no Sova: nothing is missing
+	}
 	if err != nil {
 		s.note("// pi sessions Sova keeps were not searched: Sova did not answer at %s (%v)", s.sova.URL, err)
 		return local, nil
@@ -155,11 +157,14 @@ func leaveToSova(ctx context.Context, ix *Index) error {
 	if err != nil {
 		return err
 	}
-	var keep, dropped []string
+	var keep, dropped, plugins []string
 	for src, n := range counts {
 		switch {
-		case src == "pi", (src == "claude" || src == "cursor" || src == "cursor-agent") && !installed[src]:
+		case src == "pi":
 			dropped = append(dropped, fmt.Sprintf("%s %d", src, n))
+		case (src == "claude" || src == "cursor" || src == "cursor-agent") && !installed[src]:
+			dropped = append(dropped, fmt.Sprintf("%s %d", src, n))
+			plugins = append(plugins, src)
 		default:
 			keep = append(keep, src)
 		}
@@ -172,6 +177,10 @@ func leaveToSova(ctx context.Context, ix *Index) error {
 		}
 		fmt.Printf("  dropped %s sessions in %s: find asks Sova for the pi sessions it keeps\n",
 			strings.Join(dropped, ", "), time.Since(t0).Round(time.Second))
+		sort.Strings(plugins)
+		for _, p := range plugins {
+			fmt.Printf("  %s is a plugin now: `recall plugin install %s` indexes it again\n", p, p)
+		}
 	}
 	return ix.SetMeta(metaLeftToSova, "1")
 }

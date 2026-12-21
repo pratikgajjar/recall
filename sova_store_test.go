@@ -235,3 +235,42 @@ func TestIndexLeavesPiToSova(t *testing.T) {
 		t.Fatalf("after leaving pi to Sova: %+v, %v", hits, err)
 	}
 }
+
+// A session recall indexed from its file, then moved to Sova's store: what
+// it wrote since is found inside it (--in pi:<id>, --in .), from Sova, and
+// the old rows are not doubled. With Sova down, the file's rows answer
+// without a note.
+func TestFindInsideASessionThatMovedToSova(t *testing.T) {
+	sova := newFakeSova(t)
+	t.Setenv("RECALL_SOVA_URL", sova.srv.URL)
+	head := piSession(storedID, "/work/web", "2026-12-20T21:48:52Z")
+	old := piMsg("user", "the walrus deploy broke", "2026-12-20T21:49:00Z")
+	ix := localIndex(t, "nothing")
+	p := index.PiParser{Truncate: true}
+	var msgs []Message
+	for _, l := range []string{head, old} {
+		if m, ok := p.Entry([]byte(l)); ok {
+			m.SourceID = storedID
+			msgs = append(msgs, m)
+		}
+	}
+	if err := ix.IngestBatch(context.Background(), "pi", []Session{p.Session(storedID, len(msgs))}, msgs); err != nil {
+		t.Fatal(err)
+	}
+	sova.keep(t, storedID, head, old, piMsg("assistant", "newmarker walrus fixed after the move", "2026-12-20T22:00:00Z"))
+
+	s := newSearcher(ix)
+	in, err := s.Search("newmarker", SearchOpts{SessionID: "pi:" + storedID, Limit: 10})
+	if err != nil || len(in) != 1 || in[0].MsgIdx != 1 {
+		t.Fatalf("--in after the move: %+v, %v", in, err)
+	}
+	both, _ := s.Search("walrus", SearchOpts{SessionID: "pi:" + storedID, Limit: 10})
+	if len(both) != 2 {
+		t.Fatalf("walrus inside: %+v, want the old and the new message once each", both)
+	}
+	sova.down = true
+	s = newSearcher(ix)
+	if h, _ := s.Search("walrus", SearchOpts{SessionID: "pi:" + storedID, Limit: 10}); len(h) != 1 || len(s.notes) != 0 {
+		t.Fatalf("Sova down: %+v, notes %v", h, s.notes)
+	}
+}
