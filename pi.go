@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
@@ -12,6 +11,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/pratikgajjar/recall/index"
 )
 
 type PiAdapter struct {
@@ -168,7 +169,7 @@ func (a *PiAdapter) ScanStream(ctx context.Context, prev string, emit EmitFunc) 
 		}
 		if !replace && ok && prevSt.SID != "" && size > prevSt.Size && prevSt.Offset <= size {
 			if p, e := a.parse(ctx, path, prevSt.Offset, prevSt.Idx, prevSt.SID, true); e == nil {
-				nextMap[path] = fileState{Size: size, MTime: mtime, Offset: p.endOffset, Idx: p.nextIdx, SID: prevSt.SID}
+				nextMap[path] = fileState{Size: size, MTime: mtime, Offset: p.endOffset, Idx: p.Next, SID: prevSt.SID}
 				if len(p.msgs) == 0 {
 					return nil // grew by non-message lines; nothing new to index
 				}
@@ -180,17 +181,17 @@ func (a *PiAdapter) ScanStream(ctx context.Context, prev string, emit EmitFunc) 
 		}
 
 		p, e := a.parse(ctx, path, 0, 0, "", true)
-		if e != nil || p.sessID == "" || len(p.msgs) == 0 {
+		if e != nil || p.SessionID == "" || len(p.msgs) == 0 {
 			// Nothing was indexed, so record no SID: growth must re-read in full
 			// and create the session, not append to one that does not exist.
 			nextMap[path] = fileState{Size: size, MTime: mtime}
 			return nil
 		}
-		if wasStored[p.sessID] {
-			delete(nextMap, storeCkptPrefix+p.sessID)
+		if wasStored[p.SessionID] {
+			delete(nextMap, storeCkptPrefix+p.SessionID)
 		}
-		nextMap[path] = fileState{Size: size, MTime: mtime, Offset: p.endOffset, Idx: p.nextIdx, SID: p.sessID}
-		return be.add(p.session(p.sessID), p.msgs)
+		nextMap[path] = fileState{Size: size, MTime: mtime, Offset: p.endOffset, Idx: p.Next, SID: p.SessionID}
+		return be.add(p.session(p.SessionID), p.msgs)
 	})
 	if err != nil {
 		return err
@@ -252,7 +253,7 @@ func (a *PiAdapter) scanStore(ctx context.Context, listed map[string]storedCount
 				nextMap[key] = prevSt
 				continue
 			}
-			nextMap[key] = storeState(c, r.next, p.nextIdx, prevSt.SID)
+			nextMap[key] = storeState(c, r.next, p.Next, prevSt.SID)
 			if len(p.msgs) == 0 {
 				continue
 			}
@@ -273,12 +274,12 @@ func (a *PiAdapter) scanStore(ctx context.Context, listed map[string]storedCount
 			}
 			continue
 		}
-		if p.sessID == "" || len(p.msgs) == 0 {
+		if p.SessionID == "" || len(p.msgs) == 0 {
 			nextMap[key] = storeState(c, r.next, 0, "")
 			continue
 		}
-		nextMap[key] = storeState(c, r.next, p.nextIdx, p.sessID)
-		if err := be.add(p.session(p.sessID), p.msgs); err != nil {
+		nextMap[key] = storeState(c, r.next, p.Next, p.SessionID)
+		if err := be.add(p.session(p.SessionID), p.msgs); err != nil {
 			return err
 		}
 	}
@@ -367,35 +368,22 @@ func (a *PiAdapter) OpenURL(sourceID string) string {
 }
 
 type piParse struct {
-	sessID, project    string
-	startedAt, endedAt int64
-	firstUser          string
-	msgs               []Message
-	endOffset          int64
-	nextIdx            int
-	usage              Session // usage fields only; see (piParse).session
+	index.PiParser
+	msgs      []Message
+	endOffset int64
 }
 
-// session assembles the Session this parse produced, carrying the usage pi
-// records on every assistant turn — the same numbers `/usage` reports.
-func (p piParse) session(sourceID string) Session {
-	s := p.usage
-	s.Source, s.SourceID = "pi", sourceID
-	s.Project, s.Title = p.project, titleFromPrompt(p.firstUser)
-	s.StartedAt, s.EndedAt = p.startedAt, p.endedAt
-	s.MsgCount = len(p.msgs)
-	return s
-}
+func (p piParse) session(sourceID string) Session { return p.Session(sourceID, len(p.msgs)) }
 
 func (a *PiAdapter) parse(ctx context.Context, path string, startOffset int64, startIdx int, knownSID string, truncate bool) (piParse, error) {
 	fh, err := os.Open(path)
 	if err != nil {
-		return piParse{sessID: knownSID, nextIdx: startIdx}, err
+		return piParse{PiParser: index.PiParser{SessionID: knownSID, Next: startIdx}}, err
 	}
 	defer fh.Close()
 	if startOffset > 0 {
 		if _, err := fh.Seek(startOffset, io.SeekStart); err != nil {
-			return piParse{sessID: knownSID, nextIdx: startIdx}, err
+			return piParse{PiParser: index.PiParser{SessionID: knownSID, Next: startIdx}}, err
 		}
 	}
 	return a.parseFrom(ctx, fh, startOffset, startIdx, knownSID, truncate)
@@ -404,234 +392,18 @@ func (a *PiAdapter) parse(ctx context.Context, path string, startOffset int64, s
 // parseFrom reads pi entries as JSONL lines from r, which starts startOffset
 // bytes into the transcript: a file, or a stored session's entries.
 func (a *PiAdapter) parseFrom(ctx context.Context, r io.Reader, startOffset int64, startIdx int, knownSID string, truncate bool) (piParse, error) {
-	res := piParse{sessID: knownSID, nextIdx: startIdx}
-	idx := startIdx
+	res := piParse{PiParser: index.PiParser{SessionID: knownSID, Next: startIdx, Truncate: truncate}}
 	consumed, err := scanLines(ctx, r, func(line []byte) error {
-		var ev PiEvent
-		if JSONUnmarshal(line, &ev) != nil {
-			return nil
-		}
-		ts := parseClaudeTime(ev.Timestamp)
-		switch ev.Type {
-		case "session":
-			if ev.ID != "" {
-				res.sessID = ev.ID
-			}
-			if ev.CWD != "" {
-				res.project = ev.CWD
-			}
-			res.startedAt = ts
-		case "model_change":
-			if ev.ModelID != "" {
-				res.usage.Model = ev.ModelID
-			}
-		case "custom_message":
-			// What an extension delivers into the conversation: Slack
-			// replies, agent messages, wakeups. Shown ones read as user turns.
-			if ev.Display != nil && !*ev.Display {
-				return nil
-			}
-			ev.Message = PiMessage{Role: "user:" + ev.CustomType, Content: ev.Content}
-			fallthrough
-		case "message":
-			if u := ev.Message.Usage; u != nil {
-				if ev.Message.Model != "" {
-					res.usage.Model = ev.Message.Model
-				}
-				res.usage.TokensIn += u.Input
-				res.usage.TokensOut += u.Output
-				res.usage.CacheRead += u.CacheRead
-				res.usage.CacheWrite += u.CacheWrite
-				res.usage.CostUSD += u.Cost.Total
-			}
-			text := ev.Message.Text()
-			if text == "" {
-				return nil
-			}
-			res.usage.Chars += int64(len(text))
-			if ts > res.endedAt {
-				res.endedAt = ts
-			}
-			if res.startedAt == 0 || (ts > 0 && ts < res.startedAt) {
-				res.startedAt = ts
-			}
-			if ev.Message.Role == "user" && res.firstUser == "" && !looksLikeWrapper(text) {
-				res.firstUser = text
-			}
-			if truncate && len(text) > indexTextMax {
-				text = text[:indexTextMax]
-			}
-			res.msgs = append(res.msgs, Message{SourceID: res.sessID, Idx: idx, Role: ev.Message.qualifiedRole(), TS: ts, Text: text})
-			idx++
+		if m, ok := res.Entry(line); ok {
+			res.msgs = append(res.msgs, m)
 		}
 		return nil
 	})
 	res.endOffset = startOffset + consumed
-	res.nextIdx = idx
 	for i := range res.msgs {
 		if res.msgs[i].SourceID == "" {
-			res.msgs[i].SourceID = res.sessID
+			res.msgs[i].SourceID = res.SessionID
 		}
 	}
 	return res, err
-}
-
-type PiEvent struct {
-	Type      string    `json:"type"`
-	ID        string    `json:"id"`
-	CWD       string    `json:"cwd"`
-	Timestamp string    `json:"timestamp"`
-	ModelID   string    `json:"modelId"` // on type=model_change
-	Message   PiMessage `json:"message"`
-	// On type=custom_message: who delivered it, whether pi shows it, and
-	// its text in place of a message.
-	CustomType string        `json:"customType"`
-	Display    *bool         `json:"display"`
-	Content    PiMessageBody `json:"content"`
-}
-
-type PiMessage struct {
-	Role    string        `json:"role"`
-	Model   string        `json:"model"`
-	Content PiMessageBody `json:"content"`
-	Usage   *PiUsage      `json:"usage"`
-	// pi names the tool behind every result and flags failures. Both were being
-	// dropped, leaving a reader to match results to calls by position.
-	ToolName string `json:"toolName"`
-	IsError  bool   `json:"isError"`
-}
-
-// qualifiedRole tags a tool result with the tool that produced it, and marks
-// failures. canonicalRole still sees "tool" in the prefix, so role filtering is
-// unaffected.
-func (m PiMessage) qualifiedRole() string {
-	if m.ToolName == "" {
-		return m.Role
-	}
-	name := m.ToolName
-	if m.IsError {
-		name += "!err"
-	}
-	return m.Role + ":" + name
-}
-
-// PiUsage is the real per-assistant-message accounting pi writes to the
-// session log. Cost is already computed against the model's price sheet.
-type PiUsage struct {
-	Input      int64 `json:"input"`
-	Output     int64 `json:"output"`
-	CacheRead  int64 `json:"cacheRead"`
-	CacheWrite int64 `json:"cacheWrite"`
-	Cost       struct {
-		Total float64 `json:"total"`
-	} `json:"cost"`
-}
-
-type PiMessageBody struct {
-	str   string
-	parts []PiPart
-}
-
-func (b *PiMessageBody) UnmarshalJSON(data []byte) error {
-	for i, c := range data {
-		switch c {
-		case ' ', '\t', '\n', '\r':
-			continue
-		case '"':
-			return JSONUnmarshal(data[i:], &b.str)
-		case '[':
-			return JSONUnmarshal(data[i:], &b.parts)
-		}
-		break
-	}
-	return nil
-}
-
-type PiPart struct {
-	Type      string          `json:"type"`
-	Text      string          `json:"text"`
-	Name      string          `json:"name"`
-	Content   PiToolResult    `json:"content"`
-	Arguments json.RawMessage `json:"arguments"`
-}
-
-type PiToolResult struct {
-	str   string
-	parts []PiPart
-}
-
-func (r *PiToolResult) UnmarshalJSON(data []byte) error {
-	for i, c := range data {
-		switch c {
-		case ' ', '\t', '\n', '\r':
-			continue
-		case '"':
-			return JSONUnmarshal(data[i:], &r.str)
-		case '[':
-			return JSONUnmarshal(data[i:], &r.parts)
-		}
-		break
-	}
-	return nil
-}
-
-func (m PiMessage) Text() string {
-	if m.Content.str != "" {
-		return m.Content.str
-	}
-	var b strings.Builder
-	for _, p := range m.Content.parts {
-		switch p.Type {
-		case "text":
-			if p.Text == "" {
-				continue
-			}
-			if b.Len() > 0 {
-				b.WriteByte('\n')
-			}
-			b.WriteString(p.Text)
-		case "thinking":
-
-		case "toolCall":
-			if p.Name == "" {
-				continue
-			}
-			if b.Len() > 0 {
-				b.WriteByte('\n')
-			}
-			b.WriteString("[tool:")
-			b.WriteString(p.Name)
-			b.WriteByte(']')
-			if a := toolCallText(p.Name, p.Arguments); a != "" {
-				b.WriteByte(' ')
-				b.WriteString(a)
-			}
-		case "toolResult":
-			if s := p.Content.str; s != "" {
-				if len(s) > 400 {
-					s = clipUTF8(s, 400)
-				}
-				if b.Len() > 0 {
-					b.WriteByte('\n')
-				}
-				b.WriteString("[result] ")
-				b.WriteString(s)
-			}
-			for _, inner := range p.Content.parts {
-				if inner.Text == "" {
-					continue
-				}
-				t := inner.Text
-				if len(t) > 400 {
-					t = clipUTF8(t, 400)
-				}
-				if b.Len() > 0 {
-					b.WriteByte('\n')
-				}
-				b.WriteString("[result] ")
-				b.WriteString(t)
-			}
-		}
-	}
-	return b.String()
 }

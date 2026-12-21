@@ -1,4 +1,4 @@
-package main
+package index
 
 import (
 	"context"
@@ -56,7 +56,7 @@ func indexDSN(path string, readOnly bool) string {
 	return path + "?" + strings.Join(params, "&")
 }
 
-func openIndex(path string) (*Index, error) {
+func Open(path string) (*Index, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
@@ -69,7 +69,7 @@ func openIndex(path string) (*Index, error) {
 		db.Close()
 		// A schema refusal is already a complete sentence aimed at a person;
 		// wrapping it in "bootstrap:" only buries the instruction.
-		if errors.Is(err, errNewerSchema) {
+		if errors.Is(err, ErrNewerSchema) {
 			return nil, err
 		}
 		return nil, fmt.Errorf("bootstrap: %w", err)
@@ -77,7 +77,7 @@ func openIndex(path string) (*Index, error) {
 	return &Index{db: db}, nil
 }
 
-func openIndexRead(path string) (*Index, error) {
+func OpenRead(path string) (*Index, error) {
 	db, err := sql.Open("sqlite", indexDSN(path, true))
 	if err != nil {
 		return nil, err
@@ -94,7 +94,7 @@ func openIndexRead(path string) (*Index, error) {
 		if newerSchema(v) {
 			return nil, fmt.Errorf("%w (v%s); this build understands v%s — upgrade recall."+
 				" Rebuilding here would downgrade an index other tools may be sharing",
-				errNewerSchema, v, schemaVersion)
+				ErrNewerSchema, v, schemaVersion)
 		}
 		have := v
 		if have == "" {
@@ -172,13 +172,13 @@ func bootstrap(db *sql.DB) error {
 		}
 	}
 	if err := migrateSchema(db); err != nil {
-		if errors.Is(err, errNewerSchema) {
+		if errors.Is(err, ErrNewerSchema) {
 			return err
 		}
 		return fmt.Errorf("migrate schema: %w", err)
 	}
 	ftsStmts := []string{
-		// `tail` holds everything past the first excerptMax characters of a
+		// `tail` holds everything past the first ExcerptMax characters of a
 		// message, in windows, as extra rows. It is weighted down at query time
 		// (see tailWeight) so that deep text is findable without competing with
 		// the opening of a message, which is where the topic is usually stated.
@@ -244,8 +244,8 @@ func bootstrap(db *sql.DB) error {
 //     session began, and `day`, its UTC day as a token, so the window is
 //     part of the MATCH. The shape check below drops and rebuilds the table.
 //
-// errNewerSchema marks the one situation where rebuilding is the wrong answer.
-var errNewerSchema = errors.New("index was written by a newer recall")
+// ErrNewerSchema marks the one situation where rebuilding is the wrong answer.
+var ErrNewerSchema = errors.New("index was written by a newer recall")
 
 // newerSchema reports whether an index was written by a build that knows more
 // than this one. Treating that as "outdated" and rebuilding is how a shared
@@ -285,7 +285,7 @@ func migrateSchema(db *sql.DB) error {
 	// whatever the newer build recorded, silently.
 	if newerSchema(version) {
 		return fmt.Errorf("%w (v%s); this build understands v%s — upgrade recall"+
-			" rather than rebuilding", errNewerSchema, version, schemaVersion)
+			" rather than rebuilding", ErrNewerSchema, version, schemaVersion)
 	}
 
 	dirty := false
@@ -516,6 +516,13 @@ func (d *ftsDropper) forgetRanges(pk string) error {
 }
 
 func (ix *Index) IngestBatch(ctx context.Context, source string, sessions []Session, msgs []Message) error {
+	return ix.IngestWithMeta(ctx, source, sessions, msgs, nil)
+}
+
+// IngestWithMeta is IngestBatch that also sets meta keys in the same
+// transaction: a caller's cursor into its source (Sova keeps one per stored
+// session) then never runs ahead of, or behind, the rows it describes.
+func (ix *Index) IngestWithMeta(ctx context.Context, source string, sessions []Session, msgs []Message, meta map[string]string) error {
 	tx, err := ix.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -750,6 +757,11 @@ func (ix *Index) IngestBatch(ctx context.Context, source string, sessions []Sess
 	if err := addStale(ctx, tx, dropper.deleted); err != nil {
 		return err
 	}
+	for k, v := range meta {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, k, v); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
 
@@ -793,7 +805,7 @@ var toolArgSuffix = regexp.MustCompile(`(?m)^(\[(?:tool|tool_use):[^\]]+\]|\[cal
 // It divides a message into the opening that is indexed normally and the
 // windows of everything after it.
 //
-// Truncating at excerptMax left 44% of all human and model prose unsearchable:
+// Truncating at ExcerptMax left 44% of all human and model prose unsearchable:
 // only ~5% of parts are long enough to cut, but they carry nearly half the
 // characters, because long messages are where the substance is. Indexing all of
 // it at equal weight was tried three ways — a bigger cap, and windows 3 and 40
@@ -815,10 +827,10 @@ func splitForIndex(s string) (head string, tail []string) {
 	if s == "" {
 		return "", nil
 	}
-	if len(s) <= excerptMax {
+	if len(s) <= ExcerptMax {
 		return s, nil
 	}
-	cut := boundary(s, 0, excerptMax)
+	cut := boundary(s, 0, ExcerptMax)
 	head = strings.TrimSpace(s[:cut])
 	// Repetitive text — a progress bar, a log line retried fifty times — yields
 	// windows identical to each other. They add no searchable content, only
@@ -835,7 +847,7 @@ func splitForIndex(s string) (head string, tail []string) {
 		for start > 0 && !utf8.RuneStart(s[start]) {
 			start--
 		}
-		end := start + excerptMax
+		end := start + ExcerptMax
 		if end >= len(s) {
 			emit(strings.TrimSpace(s[start:]))
 			break
@@ -858,7 +870,7 @@ func boundary(s string, start, end int) int {
 		return len(s)
 	}
 	cut := end
-	if i := strings.LastIndexAny(s[start:end], " \n\t"); i > excerptMax-chunkSnap {
+	if i := strings.LastIndexAny(s[start:end], " \n\t"); i > ExcerptMax-chunkSnap {
 		cut = start + i
 	}
 	for cut > start && !utf8.RuneStart(s[cut]) {
@@ -1234,6 +1246,34 @@ func (ix *Index) SetMeta(k, v string) error {
 	return err
 }
 
+// MetaPrefix is every meta key that starts with prefix, the prefix cut off.
+func (ix *Index) MetaPrefix(prefix string) (map[string]string, error) {
+	rows, err := ix.db.Query(`SELECT k, v FROM meta WHERE k >= ? AND k < ?`, prefix, prefix+"\uffff")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return nil, err
+		}
+		out[strings.TrimPrefix(k, prefix)] = v
+	}
+	return out, rows.Err()
+}
+
+// DeleteMeta removes meta keys.
+func (ix *Index) DeleteMeta(keys ...string) error {
+	for _, k := range keys {
+		if _, err := ix.db.Exec(`DELETE FROM meta WHERE k = ?`, k); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (ix *Index) GetMeta(k string) string {
 	var v string
 	if err := ix.db.QueryRow(`SELECT v FROM meta WHERE k = ?`, k).Scan(&v); err != nil {
@@ -1278,9 +1318,9 @@ type Hit struct {
 
 func (h Hit) StartedTime() time.Time { return time.UnixMilli(h.StartedAt) }
 
-// when is the hit's time for paging and "newest": the message's own, else
+// When is the hit's time for paging and "newest": the message's own, else
 // its session's start.
-func (h Hit) when() int64 {
+func (h Hit) When() int64 {
 	if h.At != 0 {
 		return h.At
 	}
@@ -2101,3 +2141,15 @@ func (ix *Index) PruneMissing(source string, seen map[string]bool) (int, error) 
 	}
 	return len(gone), nil
 }
+
+// SessionByTitle is the newest session of a source (or its family, see
+// sourceClause) whose title is exactly title, or "".
+func (ix *Index) SessionByTitle(source, title string) string {
+	var id string
+	_ = ix.db.QueryRow(`SELECT id FROM sessions WHERE `+sourceClause("source")+` AND title = ?
+		ORDER BY started_at DESC LIMIT 1`, source, source, title).Scan(&id)
+	return id
+}
+
+// DB is the index's database handle, for tests and read-only diagnostics.
+func (ix *Index) DB() *sql.DB { return ix.db }

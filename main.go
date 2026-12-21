@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"text/tabwriter"
 	"time"
+
+	"github.com/pratikgajjar/recall/index"
 )
 
 // version is set by goreleaser via -ldflags "-X main.version=..." (a plain
@@ -455,7 +457,7 @@ func openIndexOrFail() (*Index, error) {
 	if _, err := os.Stat(path); err != nil {
 		return nil, errors.New("no index yet — run `recall index` first")
 	}
-	return openIndexRead(path)
+	return index.OpenRead(path)
 }
 
 // compactBudget bounds the compaction one background `recall index` does. It
@@ -516,7 +518,7 @@ func runIndex(args []string) error {
 	}
 	defer unlock()
 
-	ix, err := openIndex(idxPath)
+	ix, err := index.Open(idxPath)
 	if err != nil {
 		return err
 	}
@@ -676,7 +678,7 @@ func runDoctor(_ []string) error {
 		return nil
 	}
 	st, _ := os.Stat(idxPath)
-	ix, err := openIndexRead(idxPath)
+	ix, err := index.OpenRead(idxPath)
 	if err != nil {
 		return err
 	}
@@ -765,7 +767,7 @@ func openIndexWriteOrFail() (*Index, error) {
 	if _, err := os.Stat(path); err != nil {
 		return nil, errors.New("no index yet — run `recall index` first")
 	}
-	return openIndex(path)
+	return index.Open(path)
 }
 
 // resolveSessionID resolves "." to the calling Pi session, not the newest
@@ -833,9 +835,9 @@ func runFind(args []string) error {
 		return nil
 	}
 	if *context_ > 0 {
-		return printHitsWithContext(context.Background(), os.Stdout, ix, hits, *context_)
+		return index.WriteHitsWithContext(context.Background(), os.Stdout, hits, *context_, transcriptReader(ix))
 	}
-	printHits(os.Stdout, hits)
+	index.WriteHits(os.Stdout, hits)
 	printPager(os.Stdout, "find", query, cf, hits)
 	return nil
 }
@@ -863,7 +865,7 @@ func printOutsideFilter(w io.Writer, ix *Index, query string, opts SearchOpts, c
 	}
 	if opts.Project != "" {
 		wide.Project, wideCF.repo = "", ""
-		removed = append(removed, "project "+shortProject(opts.Project))
+		removed = append(removed, "project "+index.ShortProject(opts.Project))
 	}
 	if len(removed) == 0 {
 		return
@@ -875,7 +877,7 @@ func printOutsideFilter(w io.Writer, ix *Index, query string, opts SearchOpts, c
 	}
 	newest := hits[0]
 	for _, h := range hits {
-		if h.when() > newest.when() {
+		if h.When() > newest.When() {
 			newest = h
 		}
 	}
@@ -885,8 +887,8 @@ func printOutsideFilter(w io.Writer, ix *Index, query string, opts SearchOpts, c
 	}
 	fmt.Fprintf(w, "// %s hits are outside the %s. The newest is from %s in %s."+
 		" To search them: %s\n",
-		count, strings.Join(removed, " and "), time.UnixMilli(newest.when()).Format("2006-01-02"),
-		shortProject(newest.Project), pagerBase("find", query, wideCF))
+		count, strings.Join(removed, " and "), time.UnixMilli(newest.When()).Format("2006-01-02"),
+		index.ShortProject(newest.Project), pagerBase("find", query, wideCF))
 }
 
 // printPager emits one-line, copy-pasteable next/prev page commands so an agent
@@ -901,7 +903,7 @@ func printPager(w io.Writer, verb, query string, cf commonFlags, hits []Hit) {
 	var tmin, tmax int64
 	// Search bounds apply to message time, so page on it too.
 	for _, h := range hits {
-		at := h.when()
+		at := h.When()
 		if at == 0 {
 			continue
 		}
@@ -946,88 +948,14 @@ func pagerBase(verb, query string, cf commonFlags) string {
 	return strings.Join(parts, " ")
 }
 
-func printHits(w io.Writer, hits []Hit) {
-	if len(hits) == 0 {
-		fmt.Fprintln(w, "no matches")
-		return
-	}
-	// When every hit is from the same session — which is exactly what a
-	// session-scoped search returns — the date, source, project, title and a
-	// 45-character session id are identical on every line. State them once and
-	// let each hit be just its location and snippet.
-	if sid := loneSession(hits); sid != "" {
-		h0 := hits[0]
-		title := h0.Title
-		if title == "" {
-			title = "(untitled)"
-		}
-		fmt.Fprintf(w, "%s  %s  %s  %s\nid=%s  (%d hits)\n\n",
-			h0.StartedTime().Format("2006-01-02 15:04"), h0.Source,
-			shortProject(h0.Project), truncate(title, 60), sid, len(hits))
-		for _, h := range hits {
-			fmt.Fprintf(w, "  msg=%-6d %-10s %s\n", h.MsgIdx, h.Role,
-				strings.ReplaceAll(h.Snippet, "\n", " "))
-		}
-		fmt.Fprintln(w)
-		return
-	}
-	for _, h := range hits {
-		when := time.UnixMilli(h.when()).Format("2006-01-02 15:04") // when it was said
-		proj := shortProject(h.Project)
-		title := h.Title
-		if title == "" {
-			title = "(untitled)"
-		}
-		fmt.Fprintf(w, "%s  %-6s  %-24s  %s\n", when, h.Source, truncate(proj, 24), truncate(title, 60))
-		fmt.Fprintf(w, "    id=%s  msg=%d  role=%s\n", h.SessionID, h.MsgIdx, h.Role)
-		if h.Snippet != "" {
-			fmt.Fprintf(w, "    %s\n", strings.ReplaceAll(h.Snippet, "\n", " "))
-		}
-		fmt.Fprintln(w)
-	}
-}
-
-// loneSession returns the shared session id when every hit came from the same
-// session, else "". Two hits is the point at which repeating the header costs
-// more than a shared one.
-func loneSession(hits []Hit) string {
-	if len(hits) < 2 {
-		return ""
-	}
-	id := hits[0].SessionID
-	for _, h := range hits[1:] {
-		if h.SessionID != id {
-			return ""
-		}
-	}
-	return id
-}
-
-func shortProject(p string) string {
-	if p == "" {
-		return "(none)"
-	}
-	if home, err := os.UserHomeDir(); err == nil && strings.HasPrefix(p, home) {
-		return "~" + strings.TrimPrefix(p, home)
-	}
-	return p
-}
-
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n-1] + "…"
-}
-
 func runShow(args []string) error {
 	fs := flag.NewFlagSet("show", flag.ExitOnError)
 	asJSON := fs.Bool("json", false, "machine-readable")
 	rng := fs.String("range", "", "Python-style slice FROM:TO (e.g. 100:200, :50, -10:)")
 	outline := fs.Bool("outline", false, "one line per message: [N] role: first-line")
 	roles := fs.String("role", "", "comma-separated roles to keep: user,assistant,tool")
-	toolChars := fs.Int("tool-chars", defaultToolChars, "cap tool-result bodies at N chars (0 = uncapped)")
-	maxChars := fs.Int("max-chars", defaultMaxChars, "cap total transcript output, paging the rest (0 = uncapped)")
+	toolChars := fs.Int("tool-chars", index.DefaultToolChars, "cap tool-result bodies at N chars (0 = uncapped)")
+	maxChars := fs.Int("max-chars", index.DefaultMaxChars, "cap total transcript output, paging the rest (0 = uncapped)")
 	flagArgs, posArgs := splitFlagsAndArgs(args, sharedBoolFlags)
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
@@ -1078,11 +1006,18 @@ func printTranscriptTo(ctx context.Context, w io.Writer, ix *Index, id string, a
 	// Same guard MCP applies: an unsliced request against a huge session dumps
 	// megabytes nobody asked for. It lived only on the MCP path, so `recall show`
 	// and anything piping it stayed unprotected — apply it where both route through.
-	opts, prelude := applyBigSessionCap(opts, len(msgs))
+	opts, prelude := index.ApplyBigSessionCap(opts, len(msgs))
 	if prelude != "" {
 		fmt.Fprint(w, prelude)
 	}
-	return renderTranscript(w, s, msgs, opts)
+	return index.RenderTranscript(w, s, msgs, opts)
+}
+
+// transcriptReader renders a session of ix from the source that wrote it.
+func transcriptReader(ix *Index) func(context.Context, io.Writer, string, transcriptOpts) error {
+	return func(ctx context.Context, w io.Writer, id string, opts transcriptOpts) error {
+		return printTranscriptTo(ctx, w, ix, id, false, opts)
+	}
 }
 
 func adapterFor(source string) Adapter {
@@ -1228,7 +1163,7 @@ func runStats(args []string) error {
 			}
 			fmt.Fprintf(w, "\t%d\t%d\t%s\t%s\t  %s\n",
 				r.Sessions, r.Messages, fmtTokens(r.Tokens, r.Estimated),
-				fmtCost(r.CostUSD), shortProject(proj))
+				fmtCost(r.CostUSD), index.ShortProject(proj))
 		}
 		if n := len(group) - len(shown); n > 0 {
 			fmt.Fprintf(w, "\t\t\t\t\t  … %d more (--projects 0)\n", n)
@@ -1255,7 +1190,7 @@ func runStats(args []string) error {
 			// Cursor names a best-of-N composer after every model it ran, which
 			// is one 60-char cell that pads the column for every other row.
 			fmt.Fprintf(mw, "%s\t%s\t%d\t%s\t%s\t%s\n",
-				truncate(m.Model, 28), m.Source, m.Sessions,
+				index.Truncate(m.Model, 28), m.Source, m.Sessions,
 				fmtTokens(m.Tokens, m.Estimated), cached, fmtCost(m.CostUSD))
 		}
 		if n := len(models) - len(shown); n > 0 {
@@ -1363,10 +1298,8 @@ func fmtCost(usd float64) string {
 func runSourceAlias(source string, args []string) error {
 	q := strings.Join(args, " ")
 	if q != "" && !strings.Contains(" "+q, " -") {
-		if ix, err := openIndexRead(defaultIndexPath()); err == nil {
-			var id string
-			_ = ix.db.QueryRow(`SELECT id FROM sessions WHERE `+sourceClause("source")+` AND title = ?
-				ORDER BY started_at DESC LIMIT 1`, source, source, q).Scan(&id)
+		if ix, err := index.OpenRead(defaultIndexPath()); err == nil {
+			id := ix.SessionByTitle(source, q)
 			// A document can hit twice (title and body), so look at three.
 			hits, _ := ix.Search(q, SearchOpts{Source: source, Limit: 3})
 			docs := map[string]bool{}

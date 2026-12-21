@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/pratikgajjar/recall/index"
 )
 
 // fakeMemory serves notes over HTTP: the ones written
@@ -216,7 +218,7 @@ func TestPluginRemoveKeepsWhatAnotherAdapterOwns(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, "victim.lua"), []byte("return { id = \"memory\" }"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	ix, err := openIndex(path)
+	ix, err := index.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,7 +248,7 @@ func TestPluginRemoveKeepsWhatAnotherAdapterOwns(t *testing.T) {
 			t.Fatalf("%s.lua still installed: %v", name, err)
 		}
 	}
-	ix, err = openIndexRead(path)
+	ix, err = index.OpenRead(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +262,7 @@ func TestPluginRemoveKeepsWhatAnotherAdapterOwns(t *testing.T) {
 	if err := runPluginRemove([]string{"notes2"}); err != nil {
 		t.Fatal(err)
 	}
-	ix, err = openIndexRead(path)
+	ix, err = index.OpenRead(path)
 	if err != nil {
 		t.Fatal(err)
 	}

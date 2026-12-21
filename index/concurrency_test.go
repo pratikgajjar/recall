@@ -1,4 +1,4 @@
-package main
+package index
 
 import (
 	"context"
@@ -91,15 +91,15 @@ func TestBulkModeStaysWAL(t *testing.T) {
 // A read-only handle must reject writes — it can never bootstrap or take a
 // write lock, so a search can't contend with the indexer.
 func TestOpenIndexReadRejectsWrites(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "index.sqlite")
-	w, err := openIndex(path)
+	path := filepath.Join(t.TempDir(), "sqlite")
+	w, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	seedSession(t, w, "pi:s1", "/work/web", "alpha", "alpha bravo charlie")
 	w.Close()
 
-	r, err := openIndexRead(path)
+	r, err := OpenRead(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,8 +118,8 @@ func TestOpenIndexReadRejectsWrites(t *testing.T) {
 // = separate locks, like separate processes): a writer ingesting in a loop while
 // readers search continuously. With WAL + query_only readers, none should error.
 func TestConcurrentReadsDuringIndexing(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "index.sqlite")
-	w, err := openIndex(path)
+	path := filepath.Join(t.TempDir(), "sqlite")
+	w, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +154,7 @@ func TestConcurrentReadsDuringIndexing(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			rd, err := openIndexRead(path)
+			rd, err := OpenRead(path)
 			if err != nil {
 				errs <- err
 				return

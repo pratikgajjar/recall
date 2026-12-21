@@ -1,10 +1,11 @@
-package main
+package index
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -12,9 +13,9 @@ import (
 	"unicode/utf8"
 )
 
-// transcriptOpts controls how a session is rendered. Both CLI (recall show)
-// and the MCP recall_transcript tool route through renderTranscript with these.
-type transcriptOpts struct {
+// TranscriptOpts controls how a session is rendered. Both CLI (recall show)
+// and the MCP recall_transcript tool route through RenderTranscript with these.
+type TranscriptOpts struct {
 	// Range is a Python-style slice string ("FROM:TO") over the message list.
 	//   ""        → full transcript
 	//   ":100"    → first 100
@@ -46,16 +47,16 @@ type transcriptOpts struct {
 	OmitHeader bool
 }
 
-// defaultMaxChars bounds one transcript read. Set well above a normal window
+// DefaultMaxChars bounds one transcript read. Set well above a normal window
 // (a 20-message slice lands far below it) so only the half-a-session requests
 // get paged.
-const defaultMaxChars = 20000
+const DefaultMaxChars = 20000
 
-// defaultToolChars is the cap applied when a caller expresses no preference.
+// DefaultToolChars is the cap applied when a caller expresses no preference.
 // Chosen to comfortably hold a short command's full output while cutting the
 // file dumps: p50 of tool results in the measured corpus is well under this,
 // so typical results pass through whole and only the outliers are clipped.
-const defaultToolChars = 600
+const DefaultToolChars = 600
 
 // clipToolBody trims an over-long tool result, replacing the tail with a count
 // of what was dropped. The marker is explicit so a reader knows to go and get
@@ -76,7 +77,7 @@ func clipToolBody(body string, limit int) string {
 		cut, dropped, lines)
 }
 
-// canonicalRole maps adapter-specific role labels into three buckets so a
+// CanonicalRole maps adapter-specific role labels into three buckets so a
 // filter like --role tool catches tool, toolResult, toolCall, function_call,
 // function_call_output, etc. uniformly across sources.
 // toolCallArgKeys are the fields that identify what a call actually did, in
@@ -88,14 +89,14 @@ func clipToolBody(body string, limit int) string {
 // already name their target.
 var toolCallArgKeys = []string{"command", "path", "query", "pattern", "file_path"}
 
-// argSummary picks the identifying argument and clips it hard. This is a
+// ArgSummary picks the identifying argument and clips it hard. This is a
 // summary for a human or model skimming history, not a reproduction.
-func argSummary(raw json.RawMessage) string {
+func ArgSummary(raw json.RawMessage) string {
 	if len(raw) == 0 {
 		return ""
 	}
 	var m map[string]any
-	if JSONUnmarshal(raw, &m) != nil {
+	if jsonUnmarshal(raw, &m) != nil {
 		return ""
 	}
 	for _, k := range toolCallArgKeys {
@@ -105,7 +106,7 @@ func argSummary(raw json.RawMessage) string {
 		}
 		v = strings.TrimSpace(strings.ReplaceAll(v, "\n", " "))
 		if len(v) > toolArgMax {
-			v = clipUTF8(v, toolArgMax) + "\u2026"
+			v = ClipUTF8(v, toolArgMax) + "\u2026"
 		}
 		return v
 	}
@@ -136,16 +137,16 @@ var sentBodyKeys = []string{"text", "message"}
 // codemode JavaScript, where agents post most of their Slack messages.
 var codeSentBody = regexp.MustCompile(`\b(?:text|message)\s*:\s*("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|` + "`(?:[^`\\\\]|\\\\.)*`" + `)`)
 
-// toolCallText renders a tool call's arguments for the transcript and index:
-// the identifying argument, clipped (argSummary), or, for a call that sends a
+// ToolCallText renders a tool call's arguments for the transcript and index:
+// the identifying argument, clipped (ArgSummary), or, for a call that sends a
 // message, the message itself. Without it a Slack post an agent made could not
 // be found by its words.
-func toolCallText(name string, raw json.RawMessage) string {
+func ToolCallText(name string, raw json.RawMessage) string {
 	if len(raw) == 0 {
 		return ""
 	}
 	var m map[string]any
-	if JSONUnmarshal(raw, &m) != nil {
+	if jsonUnmarshal(raw, &m) != nil {
 		return ""
 	}
 	var body []string
@@ -163,11 +164,11 @@ func toolCallText(name string, raw json.RawMessage) string {
 		}
 	}
 	if len(body) == 0 {
-		return argSummary(raw)
+		return ArgSummary(raw)
 	}
 	s := strings.Join(body, "\n")
 	if len(s) > sentBodyMax {
-		s = clipUTF8(s, sentBodyMax) + "\u2026"
+		s = ClipUTF8(s, sentBodyMax) + "\u2026"
 	}
 	return s
 }
@@ -189,7 +190,7 @@ func unquoteJS(lit string) string {
 func roleLabel(role string) string {
 	base, tool, hasTool := strings.Cut(role, ":")
 	label := base
-	if canonicalRole(base) == "tool" {
+	if CanonicalRole(base) == "tool" {
 		label = "tool"
 	}
 	if hasTool && tool != "" {
@@ -198,7 +199,7 @@ func roleLabel(role string) string {
 	return label
 }
 
-func canonicalRole(r string) string {
+func CanonicalRole(r string) string {
 	rl := strings.ToLower(r)
 	// A qualified role ("user:sova-slack", a message an extension delivered
 	// into the conversation) filters as its base.
@@ -234,7 +235,7 @@ func keepRole(role string, filter map[string]bool) bool {
 	if filter == nil {
 		return true
 	}
-	return filter[canonicalRole(role)]
+	return filter[CanonicalRole(role)]
 }
 
 // parseRange interprets a Python-style slice string against a population of
@@ -285,10 +286,10 @@ func parseRange(s string, total int) (lo, hi int, err error) {
 	return lo, hi, nil
 }
 
-// renderTranscript writes a session to w according to opts. Every message
+// RenderTranscript writes a session to w according to opts. Every message
 // carries its own `## N role` header so any slice is self-locating —
 // the LLM (or human) can re-paginate without re-reading what came before.
-func renderTranscript(w io.Writer, s *Session, msgs []Message, opts transcriptOpts) error {
+func RenderTranscript(w io.Writer, s *Session, msgs []Message, opts TranscriptOpts) error {
 	if opts.Outline {
 		return renderOutline(w, s, msgs, opts)
 	}
@@ -299,7 +300,7 @@ func renderTranscript(w io.Writer, s *Session, msgs []Message, opts transcriptOp
 	}
 	roleFilter := parseRoleFilter(opts.Roles)
 	header := fmt.Sprintf("source=%s  project=%s  started=%s  msgs=%d",
-		s.Source, shortProject(s.Project),
+		s.Source, ShortProject(s.Project),
 		time.UnixMilli(s.StartedAt).Format(time.RFC3339), total)
 	if !(lo == 0 && hi == total) {
 		header += fmt.Sprintf("  shown=[%d:%d]", lo, hi)
@@ -331,7 +332,7 @@ func renderTranscript(w io.Writer, s *Session, msgs []Message, opts transcriptOp
 			written += n
 			continue
 		}
-		if canonicalRole(m.Role) == "tool" {
+		if CanonicalRole(m.Role) == "tool" {
 			body = clipToolBody(body, opts.ToolChars)
 		}
 		n, _ := fmt.Fprintf(w, "## %d %s\n%s\n\n", i, roleLabel(m.Role), body)
@@ -379,7 +380,7 @@ func renderTranscript(w io.Writer, s *Session, msgs []Message, opts transcriptOp
 // plus the tool runs between them.
 const outlineBudget = 4000
 
-func renderOutline(w io.Writer, s *Session, msgs []Message, opts transcriptOpts) error {
+func renderOutline(w io.Writer, s *Session, msgs []Message, opts TranscriptOpts) error {
 	// Render at full density first; if that blows the budget, fall back to
 	// chapters. An explicit role filter says WHICH roles are wanted, not that
 	// any amount of them is wanted: asking for role=user,assistant on a 1,991
@@ -444,7 +445,7 @@ var outlinePos = regexp.MustCompile(`^\[(\d+)`)
 
 // renderOutlineAt emits the outline. When chaptersOnly is set, assistant prose
 // is folded into the surrounding tool run instead of getting its own line.
-func renderOutlineAt(w io.Writer, s *Session, msgs []Message, opts transcriptOpts, chaptersOnly bool) error {
+func renderOutlineAt(w io.Writer, s *Session, msgs []Message, opts TranscriptOpts, chaptersOnly bool) error {
 	total := len(msgs)
 	lo, hi, err := parseRange(opts.Range, total)
 	if err != nil {
@@ -452,7 +453,7 @@ func renderOutlineAt(w io.Writer, s *Session, msgs []Message, opts transcriptOpt
 	}
 	roleFilter := parseRoleFilter(opts.Roles)
 	header := fmt.Sprintf("source=%s  project=%s  msgs=%d  (outline)",
-		s.Source, shortProject(s.Project), len(msgs))
+		s.Source, ShortProject(s.Project), len(msgs))
 	if !(lo == 0 && hi == total) {
 		header += fmt.Sprintf("  shown=[%d:%d]", lo, hi)
 	}
@@ -525,7 +526,7 @@ func renderOutlineAt(w io.Writer, s *Session, msgs []Message, opts transcriptOpt
 			stopped = i
 			break
 		}
-		if canonicalRole(m.Role) == "tool" {
+		if CanonicalRole(m.Role) == "tool" {
 			addRun(i, m, nil)
 			continue
 		}
@@ -537,7 +538,7 @@ func renderOutlineAt(w io.Writer, s *Session, msgs []Message, opts transcriptOpt
 		}
 		// Chapter mode: the user's turns structure the session, so they stay;
 		// the agent's narration between them folds into the run.
-		if chaptersOnly && canonicalRole(m.Role) == "assistant" {
+		if chaptersOnly && CanonicalRole(m.Role) == "assistant" {
 			addRun(i, m, nil)
 			continue
 		}
@@ -550,7 +551,7 @@ func renderOutlineAt(w io.Writer, s *Session, msgs []Message, opts transcriptOpt
 			first = "(empty)"
 		}
 		if len(first) > 100 {
-			first = clipUTF8(first, 100) + "…"
+			first = ClipUTF8(first, 100) + "…"
 		}
 		n, _ := fmt.Fprintf(w, "[%d] %s: %s\n", i, m.Role, first)
 		written += n
@@ -601,27 +602,30 @@ func humanChars(n int) string {
 // session from its source, so this is a cost ceiling as much as a token one.
 const contextHitLimit = 3
 
-// printHitsWithContext prints each hit followed by the messages around it,
+// WriteHitsWithContext prints each hit followed by the messages around it,
 // collapsing the two-step "search, then show --range N-5:N+5" into one call.
 // Same idea as grep -C: the match is rarely useful without its neighbours.
-func printHitsWithContext(ctx context.Context, w io.Writer, ix *Index, hits []Hit, n int) error {
+//
+// read renders one session's messages with opts; the caller knows where its
+// sessions live (recall: the source that wrote them; Sova: its store).
+func WriteHitsWithContext(ctx context.Context, w io.Writer, hits []Hit, n int, read func(ctx context.Context, w io.Writer, id string, opts TranscriptOpts) error) error {
 	shown := hits
 	if len(shown) > contextHitLimit {
 		shown = shown[:contextHitLimit]
 	}
 	// All from one session (the session-scoped case): identity once, not per hit.
-	shared := loneSession(shown) != ""
+	shared := LoneSession(shown) != ""
 	if shared {
 		h0 := shown[0]
 		fmt.Fprintf(w, "## %s  %s  %s\n%s\nid=%s  (%d hits expanded)\n\n",
 			h0.StartedTime().Format("2006-01-02 15:04"), h0.Source,
-			shortProject(h0.Project), h0.Title, h0.SessionID, len(shown))
+			ShortProject(h0.Project), h0.Title, h0.SessionID, len(shown))
 	}
 	for i, h := range shown {
 		if !shared {
 			fmt.Fprintf(w, "## %s  %s  %s\n%s\n",
 				h.StartedTime().Format("2006-01-02 15:04"), h.Source,
-				shortProject(h.Project), h.Title)
+				ShortProject(h.Project), h.Title)
 			if h.MsgIdx < 0 {
 				fmt.Fprintf(w, "id=%s  (title match)\n\n", h.SessionID)
 			} else {
@@ -640,10 +644,10 @@ func printHitsWithContext(ctx context.Context, w io.Writer, ix *Index, hits []Hi
 		}
 		// The hit header above already names the session, so the transcript's
 		// own title and source line would only repeat it.
-		if err := printTranscriptTo(ctx, w, ix, h.SessionID, false, transcriptOpts{
+		if err := read(ctx, w, h.SessionID, TranscriptOpts{
 			Range:      fmt.Sprintf("%d:%d", lo, hi),
-			ToolChars:  defaultToolChars,
-			MaxChars:   defaultMaxChars,
+			ToolChars:  DefaultToolChars,
+			MaxChars:   DefaultMaxChars,
 			OmitHeader: true,
 		}); err != nil {
 			return err
@@ -658,11 +662,11 @@ func printHitsWithContext(ctx context.Context, w io.Writer, ix *Index, hits []Hi
 	return nil
 }
 
-// applyBigSessionCap protects a caller from accidentally requesting a
+// ApplyBigSessionCap protects a caller from accidentally requesting a
 // 30k-message transcript. When no slice was requested and the session is big,
 // it switches to outline mode and returns a one-line note explaining how to
 // drill in with a 'range' on the next call.
-func applyBigSessionCap(opts transcriptOpts, msgCount int) (transcriptOpts, string) {
+func ApplyBigSessionCap(opts TranscriptOpts, msgCount int) (TranscriptOpts, string) {
 	// Any explicit slice signal (range / outline / role filter) means the caller
 	// knows what they want — don't override.
 	if opts.Range != "" || opts.Outline || opts.Roles != "" || msgCount <= bigSessionThreshold {
@@ -672,10 +676,10 @@ func applyBigSessionCap(opts transcriptOpts, msgCount int) (transcriptOpts, stri
 	return opts, fmt.Sprintf("// session has %d messages; defaulting to outline. Call recall_transcript again with range='FROM:TO' (e.g. range='-50:'), or role='user,assistant' to skip tool noise.\n\n", msgCount)
 }
 
-// clipUTF8 cuts s to at most n bytes without splitting a multi-byte
+// ClipUTF8 cuts s to at most n bytes without splitting a multi-byte
 // character. A plain s[:n] can end mid-rune, which leaves a broken character in
 // a stored title or printed outline for anything that is not ASCII.
-func clipUTF8(s string, n int) string {
+func ClipUTF8(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
@@ -683,4 +687,78 @@ func clipUTF8(s string, n int) string {
 		n--
 	}
 	return s[:n]
+}
+
+func WriteHits(w io.Writer, hits []Hit) {
+	if len(hits) == 0 {
+		fmt.Fprintln(w, "no matches")
+		return
+	}
+	// When every hit is from the same session — which is exactly what a
+	// session-scoped search returns — the date, source, project, title and a
+	// 45-character session id are identical on every line. State them once and
+	// let each hit be just its location and snippet.
+	if sid := LoneSession(hits); sid != "" {
+		h0 := hits[0]
+		title := h0.Title
+		if title == "" {
+			title = "(untitled)"
+		}
+		fmt.Fprintf(w, "%s  %s  %s  %s\nid=%s  (%d hits)\n\n",
+			h0.StartedTime().Format("2006-01-02 15:04"), h0.Source,
+			ShortProject(h0.Project), Truncate(title, 60), sid, len(hits))
+		for _, h := range hits {
+			fmt.Fprintf(w, "  msg=%-6d %-10s %s\n", h.MsgIdx, h.Role,
+				strings.ReplaceAll(h.Snippet, "\n", " "))
+		}
+		fmt.Fprintln(w)
+		return
+	}
+	for _, h := range hits {
+		when := time.UnixMilli(h.When()).Format("2006-01-02 15:04") // when it was said
+		proj := ShortProject(h.Project)
+		title := h.Title
+		if title == "" {
+			title = "(untitled)"
+		}
+		fmt.Fprintf(w, "%s  %-6s  %-24s  %s\n", when, h.Source, Truncate(proj, 24), Truncate(title, 60))
+		fmt.Fprintf(w, "    id=%s  msg=%d  role=%s\n", h.SessionID, h.MsgIdx, h.Role)
+		if h.Snippet != "" {
+			fmt.Fprintf(w, "    %s\n", strings.ReplaceAll(h.Snippet, "\n", " "))
+		}
+		fmt.Fprintln(w)
+	}
+}
+
+// LoneSession returns the shared session id when every hit came from the same
+// session, else "". Two hits is the point at which repeating the header costs
+// more than a shared one.
+func LoneSession(hits []Hit) string {
+	if len(hits) < 2 {
+		return ""
+	}
+	id := hits[0].SessionID
+	for _, h := range hits[1:] {
+		if h.SessionID != id {
+			return ""
+		}
+	}
+	return id
+}
+
+func ShortProject(p string) string {
+	if p == "" {
+		return "(none)"
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.HasPrefix(p, home) {
+		return "~" + strings.TrimPrefix(p, home)
+	}
+	return p
+}
+
+func Truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n-1] + "…"
 }

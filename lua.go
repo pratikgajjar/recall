@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bytedance/sonic"
+	"github.com/pratikgajjar/recall/index"
 	lua "github.com/yuin/gopher-lua"
 )
 
@@ -264,7 +265,7 @@ func (a *luaAdapter) streamLineFile(L *lua.LState, mod *lua.LTable, path string,
 func (p luaLineParse) session(source, sourceID string) Session {
 	title := p.title
 	if title == "" {
-		title = titleFromPrompt(p.firstUser)
+		title = index.TitleFromPrompt(p.firstUser)
 	}
 	if source == "cursor-agent" {
 		title = cursorSidebarTitle(loadCursorChatTitleMap(defaultCursorChatsRoot()), sourceID, title)
@@ -408,7 +409,7 @@ func deriveSessionMeta(sess Session, msgs []Message) Session {
 	if sess.Title == "" || sess.StartedAt == 0 {
 		var firstUser string
 		for _, m := range msgs {
-			if m.Role == "user" && firstUser == "" && !looksLikeWrapper(m.Text) {
+			if m.Role == "user" && firstUser == "" && !index.LooksLikeWrapper(m.Text) {
 				firstUser = m.Text
 			}
 			if sess.StartedAt == 0 || (m.TS > 0 && m.TS < sess.StartedAt) {
@@ -419,7 +420,7 @@ func deriveSessionMeta(sess Session, msgs []Message) Session {
 			}
 		}
 		if sess.Title == "" {
-			sess.Title = titleFromPrompt(firstUser)
+			sess.Title = index.TitleFromPrompt(firstUser)
 		}
 	}
 	sess.MsgCount = len(msgs)
@@ -480,12 +481,12 @@ func (a *luaAdapter) callLine(L *lua.LState, mod *lua.LTable, path string, start
 				res.endedAt = ts
 			}
 		}
-		if role == "user" && res.firstUser == "" && !looksLikeWrapper(text) {
+		if role == "user" && res.firstUser == "" && !index.LooksLikeWrapper(text) {
 			res.firstUser = text
 		}
 		res.usage.Chars += int64(len(text))
-		if truncate && len(text) > indexTextMax {
-			text = text[:indexTextMax]
+		if truncate && len(text) > index.IndexTextMax {
+			text = text[:index.IndexTextMax]
 		}
 		res.msgs = append(res.msgs, Message{Idx: idx, Role: role, TS: ts, Text: text})
 		idx++
@@ -532,8 +533,8 @@ func (a *luaAdapter) tableToMessages(v lua.LValue, sid string, truncate bool, ch
 		if chars != nil {
 			*chars += int64(len(text))
 		}
-		if truncate && len(text) > indexTextMax {
-			text = text[:indexTextMax]
+		if truncate && len(text) > index.IndexTextMax {
+			text = text[:index.IndexTextMax]
 		}
 		idx := len(out)
 		if iv := lvInt(mt.RawGetString("idx")); iv > 0 || lvHas(mt, "idx") {
@@ -688,7 +689,7 @@ func luaTime(L *lua.LState) int {
 	var ms int64
 	switch fm {
 	case "rfc3339", "":
-		ms = parseClaudeTime(s)
+		ms = index.ParseTime(s)
 	case "unix_ms":
 		ms, _ = strconv.ParseInt(strings.TrimSpace(s), 10, 64)
 	case "unix_s":
