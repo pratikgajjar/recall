@@ -212,7 +212,7 @@ func TestPluginRemoveKeepsWhatAnotherAdapterOwns(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	plugin("claude.lua", "claude")
+	plugin("codex.lua", "codex")
 	plugin("notes.lua", "memory")
 	plugin("notes2.lua", "memory")
 	if err := os.WriteFile(filepath.Join(home, "victim.lua"), []byte("return { id = \"memory\" }"), 0o644); err != nil {
@@ -223,7 +223,7 @@ func TestPluginRemoveKeepsWhatAnotherAdapterOwns(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	for _, src := range []string{"claude", "memory"} {
+	for _, src := range []string{"codex", "memory"} {
 		s := []Session{{SourceID: src + "-doc", Title: src, StartedAt: 1, MsgCount: 1}}
 		m := []Message{{SourceID: src + "-doc", Role: "user", TS: 1, Text: "kestrel " + src}}
 		if err := ix.IngestBatch(ctx, src, s, m); err != nil {
@@ -240,7 +240,7 @@ func TestPluginRemoveKeepsWhatAnotherAdapterOwns(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(home, "victim.lua")); err != nil {
 		t.Fatalf("victim.lua deleted: %v", err)
 	}
-	for _, name := range []string{"claude", "notes"} {
+	for _, name := range []string{"codex", "notes"} {
 		if err := runPluginRemove([]string{name}); err != nil {
 			t.Fatal(err)
 		}
@@ -267,7 +267,7 @@ func TestPluginRemoveKeepsWhatAnotherAdapterOwns(t *testing.T) {
 		t.Fatal(err)
 	}
 	hits, err = ix.Search("kestrel", SearchOpts{})
-	if err != nil || len(hits) != 1 || hits[0].Source != "claude" {
+	if err != nil || len(hits) != 1 || hits[0].Source != "codex" {
 		t.Fatalf("after the last memory plugin went: %+v, %v", hits, err)
 	}
 }

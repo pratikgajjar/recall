@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -15,29 +17,19 @@ import (
 // Sova (github.com/pratikgajjar/sova) runs pi sessions whose entries it keeps
 // in its own store, not in a JSONL file pi appends to: a session moved there
 // has its file renamed <file>.stored, and one born there never had a file.
-// The store is the only place such a session is current, so recall reads it
-// through Sova's loopback routes:
+// Sova indexes them itself, with this repo's package index, as their entries
+// are written, so recall asks it rather than keeping a copy:
 //
-//	POST /kv/sessions  {}                         → {"sessions":[{"session","entries","at","live"}]}
-//	POST /kv/session   {"session","from","max"}   → {"stored","live","entries":[…],"next"}
+//	GET  /search?q=…&format=json                → {"hits":[…], "building":{…}}
+//	POST /kv/session {"session","from","max"}   → {"stored","live","entries":[…],"next"}
 //
-// Each entry is one line of the session's JSONL, so the pi parser reads it
-// unchanged. Sova also writes a snapshot of each stored session under
-// ~/.pi/agent/subagents/sova-store when a run ends; recall reads those only
-// while Sova does not answer, because they lag a running session.
-
-// storeCkptPrefix marks a stored session's checkpoint entry, keyed as Sova
-// names a stored session's path ("sova-store:<id>"). Its fileState holds
-// Size = entries seen, MTime = the newest entry's time (ms), Offset = entries
-// consumed.
-const storeCkptPrefix = "sova-store:"
+// find merges Sova's hits with the local index's (Codex, memory, notes, pi
+// sessions still on files); show and open read a stored session from the
+// store, an entry per JSONL line, through the same pi parser.
 
 // storePage is how many entries one read asks for, so a session of hundreds
 // of MB is never one reply.
 const storePage = 2000
-
-// errStoreRoute is an older Sova without /kv/sessions.
-var errStoreRoute = errors.New("this Sova has no /kv/sessions route (update Sova)")
 
 type sovaStore struct {
 	URL    string
@@ -58,13 +50,6 @@ func newSovaStore() *sovaStore {
 		u = "http://127.0.0.1:7717"
 	}
 	return &sovaStore{URL: strings.TrimRight(u, "/"), Client: &http.Client{Timeout: 2 * time.Minute}}
-}
-
-type storedCount struct {
-	Session string `json:"session"`
-	Entries int64  `json:"entries"`
-	At      int64  `json:"at"`
-	Live    bool   `json:"live"`
 }
 
 type storedPage struct {
@@ -93,24 +78,61 @@ func (s *sovaStore) post(ctx context.Context, path string, body any, out any) er
 	if err != nil {
 		return err
 	}
-	if resp.StatusCode == http.StatusNotFound && path == "/kv/sessions" {
-		return errStoreRoute
-	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("sova %s: %d %s", path, resp.StatusCode, strings.TrimSpace(string(data)))
 	}
 	return JSONUnmarshal(data, out)
 }
 
-// list is every session Sova keeps, with its entry count.
-func (s *sovaStore) list(ctx context.Context) ([]storedCount, error) {
-	var out struct {
-		Sessions []storedCount `json:"sessions"`
+// sovaHits is what GET /search answers.
+type sovaHits struct {
+	Hits     []Hit `json:"hits"`
+	Building *struct {
+		Read     int64 `json:"read"`
+		Sessions int64 `json:"sessions"`
+	} `json:"building"`
+}
+
+// search asks Sova for the hits among the sessions it keeps.
+func (s *sovaStore) search(ctx context.Context, query string, opts SearchOpts) (sovaHits, error) {
+	q := url.Values{"q": {query}, "format": {"json"}, "limit": {strconv.Itoa(opts.Limit)}}
+	set := func(k, v string) {
+		if v != "" {
+			q.Set(k, v)
+		}
 	}
-	if err := s.post(ctx, "/kv/sessions", struct{}{}, &out); err != nil {
-		return nil, err
+	set("session", opts.SessionID)
+	set("repo", opts.Project)
+	// Always sent, empty included, so Sova leaves out the caller recall
+	// names and no other.
+	q.Set("exclude", opts.ExcludeSession)
+	if opts.After > 0 {
+		q.Set("after", strconv.FormatInt(opts.After, 10))
 	}
-	return out.Sessions, nil
+	if opts.Before > 0 {
+		q.Set("before", strconv.FormatInt(opts.Before, 10))
+	}
+	var out sovaHits
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.URL+"/search?"+q.Encode(), nil)
+	if err != nil {
+		return out, err
+	}
+	resp, err := s.Client.Do(req)
+	if err != nil {
+		return out, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return out, err
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return out, errors.New("this Sova has no /search (update Sova)")
+	}
+	if resp.StatusCode != http.StatusOK {
+		return out, fmt.Errorf("sova /search: %d %s", resp.StatusCode, strings.TrimSpace(string(data)))
+	}
+	return out, JSONUnmarshal(data, &out)
 }
 
 // page is up to max entries of session from entry from on.

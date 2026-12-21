@@ -1,8 +1,8 @@
 # recall
 
 Search your AI chat history from the terminal. recall reads the history of
-pi, Claude Code, Codex, Cursor and Cursor Agent, and finds a past
-conversation in milliseconds.
+pi and Codex (Claude Code, Cursor and Cursor Agent through plugins), and finds
+a past conversation in milliseconds.
 
 ![A pi agent uses recall to find how a flaky test was fixed in an earlier session, then answers](packages/pi-recall/assets/demo.png)
 
@@ -181,11 +181,12 @@ All filters apply. Row limits do not apply.
 
 | Tool | Files | Notes |
 |---|---|---|
-| pi | `~/.pi/agent/sessions/<cwd>/*.jsonl`, `~/.pi/agent/subagents/`, and sessions [Sova](https://github.com/pratikgajjar/sova) keeps in its store | Append-only JSONL. recall reads only the new lines; for a stored session, only the entries added since the last pass (`POST /kv/sessions`, `/kv/session` on `SOVA_URL`, default `127.0.0.1:7717`; `RECALL_SOVA_URL=off` reads files only). |
-| Claude Code | `~/.claude/projects/<cwd>/*.jsonl` | Append-only JSONL. |
+| pi | `~/.pi/agent/sessions/<cwd>/*.jsonl`, `~/.pi/agent/subagents/` | Append-only JSONL. recall reads only the new lines. |
+| pi, kept by [Sova](https://github.com/pratikgajjar/sova) | Sova's store | Sova indexes these sessions as they are written. `find` asks its `GET /search` and merges the hits; `show` and `open` read `POST /kv/session`. `SOVA_URL`, default `127.0.0.1:7717`; `RECALL_SOVA_URL=off` turns it off. When Sova does not answer, `find` says so and searches the rest. |
 | Codex CLI | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` | Append-only JSONL. |
-| Cursor | `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb` | SQLite, opened read-only. `workspaceStorage` gives the project folder. |
-| Cursor Agent CLI | `~/.cursor/projects/<slug>/agent-transcripts/<id>/<id>.jsonl` | No timestamps in the file, so recall uses the file time. |
+| Claude Code (plugin) | `~/.claude/projects/<cwd>/*.jsonl` | `recall plugin install claude`. |
+| Cursor (plugin) | `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb` | `recall plugin install cursor`. SQLite, opened read-only. |
+| Cursor Agent CLI (plugin) | `~/.cursor/projects/<slug>/agent-transcripts/<id>/<id>.jsonl` | `recall plugin install cursor-agent`. No timestamps in the file, so recall uses the file time. |
 
 To index another source, add a Lua plugin. See [Index anything](#index-anything).
 
@@ -239,8 +240,7 @@ change into a list of text records. All sources use one contract:
 | Message | `role`, `ts`, `text` | One searchable record in the session |
 | Checkpoint | opaque string | The point where the next scan continues |
 
-The built-in adapters for pi, Claude Code, Codex and Cursor are Go code that
-makes this contract. A Lua plugin makes the same contract without a new build
+The built-in adapters for pi and Codex are Go code that makes this contract. A Lua plugin makes the same contract without a new build
 of recall. `recall memory` is a Lua plugin.
 
 Each source that makes the contract gets these functions from recall:
@@ -329,9 +329,9 @@ recall plugin remove obsidian      # delete it and forget what it indexed
 recall plugin test my.lua sample   # show the records that a plugin makes from a file
 ```
 
-Bundled plugins: `obsidian`, `memory`, and Lua versions of `pi`,
-`claude`, `codex`, `cursor` and `cursor-agent`. A plugin with the same `id` as
-a built-in adapter replaces it. Use this to change a source without a new
+Bundled plugins: `obsidian`, `memory`, `claude`, `cursor`, `cursor-agent`, and
+Lua versions of `pi` and `codex`. A plugin with the same `id` as a built-in
+adapter replaces it. Use this to change a source without a new
 build. Tests check that the Lua versions of `pi`, `claude`, `codex` and
 `cursor` give the same records as the Go adapters.
 

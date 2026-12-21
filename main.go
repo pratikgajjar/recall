@@ -229,14 +229,11 @@ func defaultIndexPath() string {
 func defaultAdapters() []Adapter {
 	home, _ := os.UserHomeDir()
 	ads := []Adapter{
-		&CursorAdapter{UserDir: filepath.Join(home, "Library", "Application Support", "Cursor", "User")},
-		&ClaudeAdapter{Root: filepath.Join(home, ".claude", "projects")},
 		&CodexAdapter{Root: filepath.Join(home, ".codex", "sessions")},
 		&PiAdapter{Root: filepath.Join(home, ".pi", "agent", "sessions"),
-			More:   []string{filepath.Join(home, ".pi", "agent", "subagents")},
-			Store:  newSovaStore(),
-			Copies: filepath.Join(home, ".pi", "agent", "subagents", "sova-store")},
-		&CursorAgentAdapter{Root: filepath.Join(home, ".cursor", "projects")},
+			More:  []string{filepath.Join(home, ".pi", "agent", "subagents")},
+			Store: newSovaStore(),
+			Skip:  filepath.Join(home, ".pi", "agent", "subagents", "sova-store")},
 	}
 	// User-supplied Lua plugins extend the set without recompiling: each defines
 	// in Lua what records to extract; Go indexes them like any other source. A
@@ -529,6 +526,9 @@ func runIndex(args []string) error {
 	if _, err := ix.ReconcileForeignWrites(); err != nil {
 		fmt.Fprintf(os.Stderr, "  stale-row check failed: %v\n", err)
 	}
+	if err := leaveToSova(ctx, ix); err != nil {
+		return err
+	}
 	ix.BulkMode(true, *full)
 
 	start := time.Now()
@@ -781,7 +781,7 @@ func resolveSessionID(ix *Index, id string) (string, error) {
 		return "", errors.New("`.` needs PI_SESSION_ID from a Pi shell tool; pass an explicit session ID (find it with `recall find`) outside Pi")
 	}
 	id = "pi:" + piID
-	if _, err := ix.LookupSession(id); err != nil {
+	if _, err := lookupSession(ix, id); err != nil {
 		return "", fmt.Errorf("current Pi session %s is not indexed — run `recall index` (or pass an explicit session ID): %w", id, err)
 	}
 	return id, nil
@@ -821,17 +821,23 @@ func runFind(args []string) error {
 			opts.ExcludeSession = "pi:" + self
 		}
 	}
-	hits, err := ix.Search(query, opts)
+	s := newSearcher(ix)
+	hits, err := s.Search(query, opts)
 	if err != nil {
 		return err
 	}
+	defer func() {
+		for _, n := range s.notes {
+			fmt.Fprintln(os.Stderr, n)
+		}
+	}()
 	if cf.json {
 		return JSONNewEncoder(os.Stdout).Encode(hits)
 	}
 	if len(hits) == 0 {
 		// --context with no hits used to print nothing at all.
 		fmt.Println("no matches")
-		printOutsideFilter(os.Stdout, ix, query, opts, cf)
+		printOutsideFilter(os.Stdout, s, query, opts, cf)
 		return nil
 	}
 	if *context_ > 0 {
@@ -852,7 +858,9 @@ const outsideFilterLimit = 30
 // "we never did that", and the agent tells the user so. Say what the filter
 // removed and give the command without it. --in and --tag stay: they name
 // the exact thing that the caller wants.
-func printOutsideFilter(w io.Writer, ix *Index, query string, opts SearchOpts, cf commonFlags) {
+func printOutsideFilter(w io.Writer, ix interface {
+	Search(string, SearchOpts) ([]Hit, error)
+}, query string, opts SearchOpts, cf commonFlags) {
 	if strings.TrimSpace(query) == "" {
 		return
 	}
@@ -978,7 +986,7 @@ func printTranscript(ctx context.Context, ix *Index, id string, asJSON bool, opt
 // printTranscriptTo is the writer-taking form. MCP must never render to
 // os.Stdout — that stream carries JSON-RPC frames.
 func printTranscriptTo(ctx context.Context, w io.Writer, ix *Index, id string, asJSON bool, opts transcriptOpts) error {
-	s, err := ix.LookupSession(id)
+	s, err := lookupSession(ix, id)
 	if err != nil {
 		// LookupSession already names the id and says what to do about it.
 		return err
@@ -987,7 +995,15 @@ func printTranscriptTo(ctx context.Context, w io.Writer, ix *Index, id string, a
 	if ad == nil {
 		return fmt.Errorf("no adapter for source %q", s.Source)
 	}
-	msgs, err := ad.Fetch(ctx, s.SourceID)
+	var msgs []Message
+	if pa, ok := ad.(*PiAdapter); ok && s.Title == "" && s.StartedAt == 0 {
+		// A session Sova keeps: what it is comes from its entries.
+		var whole Session
+		whole, msgs, err = pa.FetchSession(ctx, s.SourceID)
+		s = &whole
+	} else {
+		msgs, err = ad.Fetch(ctx, s.SourceID)
+	}
 	if err != nil {
 		// Read handles are query_only, so this path cannot prune. Point at the
 		// command that can: nothing else removes a session whose source file was
@@ -1044,7 +1060,7 @@ func runOpen(args []string) error {
 		return err
 	}
 	defer ix.Close()
-	s, err := ix.LookupSession(posArgs[0])
+	s, err := lookupSession(ix, posArgs[0])
 	if err != nil {
 		return fmt.Errorf("session %s: %w", posArgs[0], err)
 	}

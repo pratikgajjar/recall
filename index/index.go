@@ -177,35 +177,6 @@ func bootstrap(db *sql.DB) error {
 		}
 		return fmt.Errorf("migrate schema: %w", err)
 	}
-	ftsStmts := []string{
-		// `tail` holds everything past the first ExcerptMax characters of a
-		// message, in windows, as extra rows. It is weighted down at query time
-		// (see tailWeight) so that deep text is findable without competing with
-		// the opening of a message, which is where the topic is usually stated.
-		// Indexing it at equal weight was measured three ways and cost 7-12% of
-		// MRR every time.
-		//
-		// `day` holds one token, the UTC day the message was said ("d20261205"),
-		// so a time window becomes part of the MATCH (see withDays) and FTS5
-		// narrows by it natively instead of reading every match to compare `at`.
-		// It is the last column, so snippet() prefers text and tail on a tie.
-		`CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-			session_pk UNINDEXED,
-			idx        UNINDEXED,
-			role       UNINDEXED,
-			at         UNINDEXED,
-			text,
-			tail,
-			day,
-			tokenize = 'porter unicode61 remove_diacritics 1'
-		)`,
-		`CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(
-			session_pk UNINDEXED,
-			title,
-			project,
-			tokenize = 'porter unicode61 remove_diacritics 1'
-		)`,
-	}
 	for _, s := range ftsStmts {
 		if _, err := db.Exec(s); err != nil {
 			return fmt.Errorf("%s: %w", firstLine(s), err)
@@ -222,6 +193,36 @@ func bootstrap(db *sql.DB) error {
 		}
 	}
 	return nil
+}
+
+var ftsStmts = []string{
+	// `tail` holds everything past the first ExcerptMax characters of a
+	// message, in windows, as extra rows. It is weighted down at query time
+	// (see tailWeight) so that deep text is findable without competing with
+	// the opening of a message, which is where the topic is usually stated.
+	// Indexing it at equal weight was measured three ways and cost 7-12% of
+	// MRR every time.
+	//
+	// `day` holds one token, the UTC day the message was said ("d20261205"),
+	// so a time window becomes part of the MATCH (see withDays) and FTS5
+	// narrows by it natively instead of reading every match to compare `at`.
+	// It is the last column, so snippet() prefers text and tail on a tie.
+	`CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+		session_pk UNINDEXED,
+		idx        UNINDEXED,
+		role       UNINDEXED,
+		at         UNINDEXED,
+		text,
+		tail,
+		day,
+		tokenize = 'porter unicode61 remove_diacritics 1'
+	)`,
+	`CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(
+		session_pk UNINDEXED,
+		title,
+		project,
+		tokenize = 'porter unicode61 remove_diacritics 1'
+	)`,
 }
 
 // migrateSchema brings legacy on-disk schemas up to the current version.
@@ -2153,3 +2154,85 @@ func (ix *Index) SessionByTitle(source, title string) string {
 
 // DB is the index's database handle, for tests and read-only diagnostics.
 func (ix *Index) DB() *sql.DB { return ix.db }
+
+// Retain keeps only the sessions of the sources named, and returns how many
+// sessions went. Deleting rows from FTS5 tokenizes each one again, which
+// for most of an index costs as much as building it (12 minutes for 1.6M
+// rows); so the rows kept are copied aside, the FTS tables dropped and made
+// again, and the copies put back as they were. Then a vacuum returns the
+// freed pages: it copies only the live data, which is now small.
+func (ix *Index) Retain(ctx context.Context, keep []string) (int, error) {
+	if len(keep) == 0 {
+		return 0, errors.New("retain: no source to keep")
+	}
+	in := strings.TrimSuffix(strings.Repeat("?,", len(keep)), ",")
+	args := make([]any, len(keep))
+	for i, k := range keep {
+		args[i] = k
+	}
+	var gone int
+	if err := ix.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions WHERE source NOT IN (`+in+`)`, args...).Scan(&gone); err != nil {
+		return 0, err
+	}
+	if gone == 0 {
+		return 0, nil
+	}
+	tx, err := ix.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	kept := `SELECT id FROM sessions WHERE source IN (` + in + `)`
+	for _, q := range []string{
+		`CREATE TEMP TABLE kept_msgs AS SELECT rowid AS rid, session_pk, idx, role, at, text, tail, day
+			FROM messages_fts WHERE session_pk IN (` + kept + `)`,
+		`CREATE TEMP TABLE kept_sess AS SELECT session_pk, title, project
+			FROM sessions_fts WHERE session_pk IN (` + kept + `)`,
+	} {
+		if _, err := tx.ExecContext(ctx, q, args...); err != nil {
+			return 0, err
+		}
+	}
+	for _, q := range []string{`DROP TABLE messages_fts`, `DROP TABLE sessions_fts`, `DELETE FROM msg_ranges`} {
+		if _, err := tx.ExecContext(ctx, q); err != nil {
+			return 0, err
+		}
+	}
+	for _, q := range ftsStmts {
+		if _, err := tx.ExecContext(ctx, q); err != nil {
+			return 0, err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE source NOT IN (`+in+`)`, args...); err != nil {
+		return 0, err
+	}
+	for _, q := range []string{
+		`INSERT INTO messages_fts(session_pk, idx, role, at, text, tail, day)
+			SELECT session_pk, idx, role, at, text, tail, day FROM kept_msgs ORDER BY session_pk, rid`,
+		`INSERT INTO msg_ranges(session_pk, lo, hi) SELECT session_pk, MIN(rowid), MAX(rowid) FROM messages_fts GROUP BY session_pk`,
+		`INSERT INTO sessions_fts(session_pk, title, project) SELECT session_pk, title, project FROM kept_sess`,
+		`DROP TABLE kept_msgs`,
+		`DROP TABLE kept_sess`,
+	} {
+		if _, err := tx.ExecContext(ctx, q); err != nil {
+			return 0, err
+		}
+	}
+	// The FTS tables are new and dense: no stale rows, no churn.
+	var max int64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(rowid), 0) FROM messages_fts`).Scan(&max); err != nil {
+		return 0, err
+	}
+	for k, v := range map[string]string{metaStaleRows: "0", metaChurnBase: "0", metaSeenMaxRowid: strconv.FormatInt(max, 10)} {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, k, v); err != nil {
+			return 0, err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM meta WHERE k LIKE 'ckpt:%' AND substr(k, 6) NOT IN (`+in+`)`, args...); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return gone, ix.vacuum(ctx)
+}
