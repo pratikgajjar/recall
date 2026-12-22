@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -164,5 +166,79 @@ func TestLuaParityCodexZst(t *testing.T) {
 	}
 	if ss2, _, _, err := lua.Scan(context.Background(), ckpt); err != nil || len(ss2) != 0 {
 		t.Fatalf("lua rescan = %+v, %v; want none", ss2, err)
+	}
+}
+
+// goneEntry is a directory entry whose file went away after the listing.
+type goneEntry struct{ name string }
+
+func (g goneEntry) Name() string               { return g.name }
+func (g goneEntry) IsDir() bool                { return false }
+func (g goneEntry) Type() fs.FileMode          { return 0 }
+func (g goneEntry) Info() (fs.FileInfo, error) { return nil, fs.ErrNotExist }
+
+// Codex compresses a rollout while recall walks: the listing has the .jsonl,
+// which is gone, and not the .zst. The scan reads the .zst, or --prune would
+// drop a session still on disk.
+func TestCodexReadsARolloutCompressedMidScan(t *testing.T) {
+	root := t.TempDir()
+	name := "rollout-2026-05-01T10-00-00-sess-zst-1.jsonl"
+	if err := os.WriteFile(filepath.Join(root, name+".zst"), zstCompress(t, codexRollout("2026-05-01T10:00:00Z")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ad := &CodexAdapter{Root: root}
+	var got []Session
+	nextMap := map[string]fileState{}
+	be := newBatchEmitter(func(ss []Session, _ []Message, _ string) error { got = append(got, ss...); return nil }, func() string { return "" }, 0)
+	if err := ad.scanFile(context.Background(), filepath.Join(root, name), goneEntry{name}, nil, nextMap, be); err != nil {
+		t.Fatal(err)
+	}
+	if err := be.flush(); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].SourceID != "sess-zst-1" {
+		t.Fatalf("sessions = %+v", got)
+	}
+	if _, ok := nextMap[filepath.Join(root, name+".zst")]; !ok {
+		t.Fatalf("state not saved under the .zst: %v", nextMap)
+	}
+}
+
+// Only a decode error counts as a cut-short .zst: any other failure (a
+// plugin error, a timeout) indexes nothing rather than a partial transcript.
+func TestZstDamagedOnlyForDecodeErrors(t *testing.T) {
+	root := t.TempDir()
+	d := zstCompress(t, codexRollout("2026-05-01T10:00:00Z"))
+	p := filepath.Join(root, "rollout-x.jsonl.zst")
+	if err := os.WriteFile(p, d[:len(d)-4], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := (&CodexAdapter{Root: root}).parse(context.Background(), p, 0, 0, "", true)
+	if !zstDamaged(err) {
+		t.Fatalf("cut-short decode error %v not marked", err)
+	}
+	if zstDamaged(context.DeadlineExceeded) || zstDamaged(errors.New("plugin error")) {
+		t.Fatal("a non-decode error passed for damage")
+	}
+	if got := logName("/x/abc.jsonl.zst"); got != "abc.jsonl" {
+		t.Fatalf("logName = %q", got)
+	}
+}
+
+// A line plugin that names a session after its file (claude, cursor-agent)
+// gives a compressed log the id it had before compression.
+func TestLuaZstKeepsTheFileID(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "-work-api")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	line := `{"type":"user","timestamp":"2026-05-01T10:00:00Z","cwd":"/work/api","message":{"role":"user","content":"hello zst"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "abc-123.jsonl.zst"), zstCompress(t, []byte(line)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ss, _, _, err := luaAdapterFor(t, "plugins/claude.lua", root).Scan(context.Background(), "")
+	if err != nil || len(ss) != 1 || ss[0].SourceID != "abc-123" {
+		t.Fatalf("sessions = %+v, %v; want id abc-123", ss, err)
 	}
 }

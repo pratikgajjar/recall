@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -84,61 +85,83 @@ func (a *CodexAdapter) ScanStream(ctx context.Context, prev string, emit EmitFun
 		if err != nil || d.IsDir() {
 			return nil
 		}
-		compressed, isLog := codexLogName(d.Name())
-		if !isLog {
-			return nil
-		}
-		st, statErr := d.Info()
-		if statErr != nil {
-			return nil
-		}
-		size, mtime := st.Size(), st.ModTime().UnixNano()
-		prevSt, ok := prevMap[path]
-
-		if ok && prevSt.Size == size && prevSt.MTime == mtime {
-			nextMap[path] = prevSt
-			return nil
-		}
-		// A compressed log cannot be resumed at a byte offset: the offset is in
-		// the decompressed stream, not in the file. Changed .zst files are
-		// reparsed in full; the size+mtime check above still skips them when
-		// they have not changed.
-		if !compressed && ok && prevSt.SID != "" && size > prevSt.Size && prevSt.Offset <= size {
-			if p, e := a.parse(ctx, path, prevSt.Offset, prevSt.Idx, prevSt.SID, true); e == nil {
-				nextMap[path] = fileState{Size: size, MTime: mtime, Offset: p.endOffset, Idx: p.nextIdx, SID: prevSt.SID}
-				if len(p.msgs) == 0 {
-					return nil // grew by non-message lines; nothing new to index
-				}
-				s := p.session(prevSt.SID)
-				s.Append = true
-				s.StartedAt, s.Project, s.Title = 0, "", ""
-				return be.add(s, p.msgs)
-			}
-		}
-
-		p, e := a.parse(ctx, path, 0, 0, "", true)
-		if e != nil && compressed && p.sessID != "" && len(p.msgs) > 0 {
-			// A .zst cut short (still being written, or damaged): index what
-			// decoded, so prune keeps the session, and save no state, so the
-			// next scan reads it again.
-			return be.add(p.session(p.sessID), p.msgs)
-		}
-		if e != nil || p.sessID == "" || len(p.msgs) == 0 {
-			// Nothing indexed: no SID, so growth re-reads in full (see pi.go).
-			nextMap[path] = fileState{Size: size, MTime: mtime}
-			return nil
-		}
-		endOffset := p.endOffset
-		if compressed {
-			endOffset = 0 // see above: a stream offset is not a file offset
-		}
-		nextMap[path] = fileState{Size: size, MTime: mtime, Offset: endOffset, Idx: p.nextIdx, SID: p.sessID}
-		return be.add(p.session(p.sessID), p.msgs)
+		return a.scanFile(ctx, path, d, prevMap, nextMap, be)
 	})
 	if err != nil {
 		return err
 	}
 	return be.flush()
+}
+
+// scanFile indexes one rollout the walk listed.
+func (a *CodexAdapter) scanFile(ctx context.Context, path string, d fs.DirEntry, prevMap, nextMap map[string]fileState, be *batchEmitter) error {
+	compressed, isLog := codexLogName(d.Name())
+	if !isLog {
+		return nil
+	}
+	st, statErr := d.Info()
+	if statErr != nil && !compressed {
+		// Codex compressed it since the directory was listed: the walk
+		// will not see the .zst, so read that, or --prune drops it.
+		path, compressed = path+".zst", true
+		st, statErr = os.Stat(path)
+	}
+	if statErr != nil {
+		return nil
+	}
+	if _, done := nextMap[path]; done {
+		return nil
+	}
+	size, mtime := st.Size(), st.ModTime().UnixNano()
+	prevSt, ok := prevMap[path]
+
+	if ok && prevSt.Size == size && prevSt.MTime == mtime {
+		nextMap[path] = prevSt
+		return nil
+	}
+	// A compressed log cannot be resumed at a byte offset: the offset is in
+	// the decompressed stream, not in the file. Changed .zst files are
+	// reparsed in full; the size+mtime check above still skips them when
+	// they have not changed.
+	if !compressed && ok && prevSt.SID != "" && size > prevSt.Size && prevSt.Offset <= size {
+		if p, e := a.parse(ctx, path, prevSt.Offset, prevSt.Idx, prevSt.SID, true); e == nil {
+			nextMap[path] = fileState{Size: size, MTime: mtime, Offset: p.endOffset, Idx: p.nextIdx, SID: prevSt.SID}
+			if len(p.msgs) == 0 {
+				return nil // grew by non-message lines; nothing new to index
+			}
+			s := p.session(prevSt.SID)
+			s.Append = true
+			s.StartedAt, s.Project, s.Title = 0, "", ""
+			return be.add(s, p.msgs)
+		}
+	}
+
+	p, e := a.parse(ctx, path, 0, 0, "", true)
+	if errors.Is(e, fs.ErrNotExist) && !compressed {
+		// Compressed between the stat and the open: read the .zst.
+		if zst, zErr := os.Stat(path + ".zst"); zErr == nil {
+			path, compressed = path+".zst", true
+			size, mtime = zst.Size(), zst.ModTime().UnixNano()
+			p, e = a.parse(ctx, path, 0, 0, "", true)
+		}
+	}
+	if e != nil && zstDamaged(e) && p.sessID != "" && len(p.msgs) > 0 {
+		// A .zst cut short (still being written, or damaged): index what
+		// decoded, so prune keeps the session, and save no state, so the
+		// next scan reads it again.
+		return be.add(p.session(p.sessID), p.msgs)
+	}
+	if e != nil || p.sessID == "" || len(p.msgs) == 0 {
+		// Nothing indexed: no SID, so growth re-reads in full (see pi.go).
+		nextMap[path] = fileState{Size: size, MTime: mtime}
+		return nil
+	}
+	endOffset := p.endOffset
+	if compressed {
+		endOffset = 0 // see above: a stream offset is not a file offset
+	}
+	nextMap[path] = fileState{Size: size, MTime: mtime, Offset: endOffset, Idx: p.nextIdx, SID: p.sessID}
+	return be.add(p.session(p.sessID), p.msgs)
 }
 
 func (a *CodexAdapter) Fetch(ctx context.Context, sourceID string) ([]Message, error) {
@@ -158,6 +181,9 @@ func (a *CodexAdapter) Fetch(ctx context.Context, sourceID string) ([]Message, e
 		return nil, fmt.Errorf("codex session %s not found", sourceID)
 	}
 	res, err := a.parse(ctx, found, 0, 0, sourceID, false)
+	if err != nil && zstDamaged(err) && len(res.msgs) > 0 {
+		return res.msgs, nil // what decoded, as the index has it
+	}
 	return res.msgs, err
 }
 

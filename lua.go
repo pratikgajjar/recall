@@ -258,7 +258,7 @@ func (a *luaAdapter) streamLineFile(L *lua.LState, mod *lua.LTable, path string,
 	}
 
 	p, err := a.callLine(L, mod, path, 0, 0, "", mtime/1e6, true)
-	if err != nil && zstLog(path) && p.sessID != "" && len(p.msgs) > 0 {
+	if err != nil && zstDamaged(err) && p.sessID != "" && len(p.msgs) > 0 {
 		// A .zst cut short: index what decoded, save no state (see codex.go).
 		return be.add(p.session(a.man.id, p.sessID), p.msgs)
 	}
@@ -319,7 +319,7 @@ func (a *luaAdapter) Fetch(ctx context.Context, sourceID string) (msgs []Message
 		switch a.man.kind {
 		case "line":
 			p, e := a.callLine(L, mod, path, 0, 0, "", 0, false)
-			if e == nil && p.sessID == sourceID {
+			if (e == nil || zstDamaged(e) && len(p.msgs) > 0) && p.sessID == sourceID {
 				found = p.msgs
 				return fs.SkipAll
 			}
@@ -459,8 +459,8 @@ func (a *luaAdapter) callLine(L *lua.LState, mod *lua.LTable, path string, start
 
 	state := L.NewTable()
 	state.RawSetString("path", lua.LString(path))
-	state.RawSetString("name", lua.LString(filepath.Base(path)))
-	state.RawSetString("basename", lua.LString(stem(filepath.Base(path))))
+	state.RawSetString("name", lua.LString(logName(path)))
+	state.RawSetString("basename", lua.LString(stem(logName(path))))
 	state.RawSetString("dir", lua.LString(filepath.Dir(path)))
 	state.RawSetString("mtime", lua.LNumber(mtimeMs))
 	if knownSID != "" {
