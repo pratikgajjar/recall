@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/pratikgajjar/recall/index"
+	"github.com/pratikgajjar/recall/mask"
 	"io"
 	"net"
 	"net/http"
@@ -210,7 +212,13 @@ func (e *storeDown) Error() string {
 	if oe := (*net.OpError)(nil); errors.As(err, &oe) {
 		err = oe.Err
 	}
-	return fmt.Sprintf("Sova did not answer at %s (%v)", e.url, err)
+	// The URL can hold a password, and an error body anything: masked, then
+	// kept to a line.
+	why := strings.Join(strings.Fields(mask.Text(err.Error(), index.Masked)), " ")
+	if len(why) > 300 {
+		why = index.ClipUTF8(why, 300) + "…"
+	}
+	return fmt.Sprintf("Sova did not answer at %s (%s)", mask.Text(e.url, index.Masked), why)
 }
 
 // noFile is a pi session with no file whose read from the store failed too.

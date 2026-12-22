@@ -17,6 +17,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/pratikgajjar/recall/index"
 )
@@ -421,6 +422,33 @@ func TestShowMarksTheDefaultStoreSeen(t *testing.T) {
 	}
 	if _, err := os.Stat(st.seen); err != nil {
 		t.Fatalf("no marker: %v", err)
+	}
+}
+
+// What a store error prints is masked like the rest of find and show.
+func TestStoreErrorsAreMasked(t *testing.T) {
+	token := "ghp_" + strings.Repeat("aB3dE6", 6)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "bad header "+token+"\n"+strings.Repeat("磁盘 ", 5000), 500)
+	}))
+	defer srv.Close()
+	pass := "hunter2" + "Xq9"
+	for _, u := range []string{srv.URL, "http://bob:" + pass + "@127.0.0.1:1"} {
+		t.Setenv("RECALL_SOVA_URL", u)
+		ix := localIndex(t, "walrus in codex")
+		s := newSearcher(ix)
+		if _, err := s.Search("walrus", SearchOpts{Limit: 10}); err != nil || len(s.notes) != 1 {
+			t.Fatalf("notes = %v, %v", s.notes, err)
+		}
+		_, err := lookupSession(ix, "pi:"+storedID)
+		if err == nil {
+			t.Fatal("found it")
+		}
+		for _, got := range []string{s.notes[0], err.Error()} {
+			if strings.Contains(got, token) || strings.Contains(got, pass) || !strings.Contains(got, "<masked>") || len(got) > 900 || !utf8.ValidString(got) {
+				t.Errorf("%s: %q", u, got)
+			}
+		}
 	}
 }
 
