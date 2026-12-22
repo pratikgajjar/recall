@@ -245,68 +245,92 @@ func (c moveCtx) Err() error {
 	return c.Context.Err()
 }
 
-// A session resumed (moved back, then appended to) while a scan reads its
-// other name is indexed once, whole. The second listing used to resume it at
-// the last scan's offset, in the batch that already held all of it, which
-// doubled its rows until the next --full.
-func TestScanIndexesASessionResumedMidScanOnce(t *testing.T) {
+// Codex moves a session between names and appends to it while scans run. At
+// whatever point of a scan the move falls, the session ends up indexed once
+// and whole: three messages, three rows.
+func TestScanIndexesAMovingSessionOnce(t *testing.T) {
 	const name = "rollout-2026-05-01T10-00-00-sess-zst-1.jsonl"
+	const live, archived, zst = "live/" + name, "archived/" + name, "live/" + name + ".zst"
 	plain := codexRollout("2026-05-01T10:00:00Z") // two messages
 	grown := append(append([]byte{}, plain...), []byte(codexMsg("user", "resumed", "2026-05-01T11:00:00Z")+"\n")...)
-	ctx := context.Background()
-	for _, kind := range []string{"go", "lua"} {
-		for _, away := range []string{"live/" + name + ".zst", "archived/" + name} {
-			moved := 0
-			for at := 1; at <= 30; at++ {
-				root := t.TempDir()
-				live, archived := filepath.Join(root, "live"), filepath.Join(root, "archived")
-				must := func(err error) {
-					if t.Helper(); err != nil {
-						t.Fatal(err)
+	type disk map[string][]byte // what is there; the other names are not
+	for _, c := range []struct {
+		name          string
+		first, second disk // each scanned; first may be nil
+		mid, after    disk // mid: put in place during the second scan; after: before the last one
+	}{
+		{"decompressed and resumed", disk{live: plain}, disk{zst: plain}, disk{live: grown}, nil},
+		{"unarchived and resumed", disk{live: plain}, disk{archived: plain}, disk{live: grown}, nil},
+		{"both forms on disk for a while", disk{live: plain}, disk{zst: plain}, disk{zst: plain, live: grown}, disk{live: grown}},
+		{"resumed, then archived again", disk{archived: plain}, disk{live: grown}, disk{archived: grown}, nil},
+		{"resumed mid-scan, then archived again", nil, disk{archived: plain}, disk{live: grown}, disk{archived: grown}},
+		{"continued, then archived", nil, disk{live: plain}, disk{archived: grown}, nil},
+		{"continued, then compressed", disk{live: plain}, disk{live: plain}, disk{zst: grown}, nil},
+	} {
+		for _, kind := range []string{"go", "lua"} {
+			t.Run(c.name+"/"+kind, func(t *testing.T) {
+				moved := 0
+				for at := 1; at <= 40; at++ {
+					root := t.TempDir()
+					must := func(err error) {
+						if t.Helper(); err != nil {
+							t.Fatal(err)
+						}
+					}
+					put := func(d disk) {
+						for _, rel := range []string{live, archived, zst} {
+							if data, ok := d[rel]; !ok {
+								_ = os.Remove(filepath.Join(root, rel))
+							} else {
+								if rel == zst {
+									data = zstCompress(t, data)
+								}
+								must(os.WriteFile(filepath.Join(root, rel), data, 0o644))
+							}
+						}
+					}
+					roots := []string{filepath.Join(root, "live"), filepath.Join(root, "archived")}
+					must(os.Mkdir(roots[0], 0o755))
+					must(os.Mkdir(roots[1], 0o755))
+					var ad StreamingAdapter = &CodexAdapter{Root: roots[0], More: roots[1:]}
+					if kind == "lua" {
+						l := luaAdapterFor(t, "plugins/codex.lua", roots[0])
+						l.man.roots, l.batchSessions = roots, 0
+						ad = l
+					}
+					ix, ckpt := newTestIndex(t), ""
+					scan := func(ctx context.Context) {
+						must(ad.ScanStream(ctx, ckpt, func(ss []Session, mm []Message, next string) error {
+							ckpt = next
+							return ix.IngestBatch(context.Background(), "codex", ss, mm)
+						}))
+					}
+					ctx := context.Background()
+					if c.first != nil {
+						put(c.first)
+						scan(ctx)
+					}
+					put(c.second)
+					calls, before := 0, moved
+					scan(moveCtx{ctx, &calls, at, func() { moved++; put(c.mid) }})
+					if moved == before {
+						break // past the scan's last call
+					}
+					if c.after != nil {
+						put(c.after)
+					}
+					scan(ctx)
+					var rows, distinct, count, ended int64
+					must(ix.DB().QueryRow(`SELECT count(*), count(DISTINCT idx) FROM messages_fts`).Scan(&rows, &distinct))
+					must(ix.DB().QueryRow(`SELECT msg_count, ended_at FROM sessions`).Scan(&count, &ended))
+					if rows != 3 || distinct != 3 || count != 3 || ended != 1777633200000 {
+						t.Errorf("move at call %d: rows = %d, distinct = %d, msg_count = %d, ended_at = %d; want 3 of each, ended 11:00", at, rows, distinct, count, ended)
 					}
 				}
-				move := func(from, to string, data []byte) {
-					if strings.HasSuffix(to, ".zst") {
-						data = zstCompress(t, data)
-					}
-					must(os.WriteFile(filepath.Join(root, to), data, 0o644))
-					must(os.Remove(filepath.Join(root, from)))
+				if moved < 3 {
+					t.Errorf("moved at %d points only", moved)
 				}
-				must(os.Mkdir(live, 0o755))
-				must(os.Mkdir(archived, 0o755))
-				must(os.WriteFile(filepath.Join(live, name), plain, 0o644))
-
-				var ad StreamingAdapter = &CodexAdapter{Root: live, More: []string{archived}}
-				if kind == "lua" {
-					l := luaAdapterFor(t, "plugins/codex.lua", live)
-					l.man.roots, l.batchSessions = []string{live, archived}, 0
-					ad = l
-				}
-				ix, ckpt := newTestIndex(t), ""
-				scan := func(ctx context.Context) {
-					must(ad.ScanStream(ctx, ckpt, func(ss []Session, mm []Message, next string) error {
-						ckpt = next
-						return ix.IngestBatch(context.Background(), "codex", ss, mm)
-					}))
-				}
-				scan(ctx)
-				move("live/"+name, away, plain)
-				calls, before := 0, moved
-				scan(moveCtx{ctx, &calls, at, func() { moved++; move(away, "live/"+name, grown) }})
-				if moved == before {
-					break // past the scan's last call
-				}
-				scan(ctx)
-				var rows, distinct, count int
-				must(ix.DB().QueryRow(`SELECT count(*), count(DISTINCT idx) FROM messages_fts`).Scan(&rows, &distinct))
-				must(ix.DB().QueryRow(`SELECT msg_count FROM sessions`).Scan(&count))
-				if rows != 3 || distinct != 3 || count != 3 {
-					t.Errorf("%s, back from %s at call %d: rows = %d, distinct = %d, msg_count = %d; want 3", kind, away, at, rows, distinct, count)
-				}
-			}
-			if moved < 3 {
-				t.Errorf("%s, %s: moved at %d points only", kind, away, moved)
-			}
+			})
 		}
 	}
 }

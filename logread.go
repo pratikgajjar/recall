@@ -85,27 +85,15 @@ func supersededZst(path string) bool {
 // first listing runs: gone under one name before recall reads it, there under
 // another recall has passed. Without the second listing, --prune drops a
 // session that is still on disk.
-//
-// again runs once, before the first log the second listing adds. The first
-// listing may have read that session under its other name, so the caller must
-// read it whole, not resume it at the last scan's offset, and in a batch of
-// its own: ingest merges the messages one batch holds for a session.
-func scanTwice(walk func(fn func(path string, d fs.DirEntry) error) error, visit func(path string, d fs.DirEntry) error, again func() error) error {
+func scanTwice(walk func(fn func(path string, d fs.DirEntry) error) error, visit func(path string, d fs.DirEntry) error) error {
 	visited := map[string]bool{}
-	started := false
-	for pass := range 2 {
+	for range 2 {
 		if err := walk(func(path string, d fs.DirEntry) error {
 			if visited[path] || supersededZst(path) {
 				return nil
 			}
 			if _, err := d.Info(); err != nil {
 				return nil // gone since it was listed: not visited
-			}
-			if pass == 1 && !started {
-				started = true
-				if err := again(); err != nil {
-					return err
-				}
 			}
 			visited[path] = true
 			return visit(path, d)

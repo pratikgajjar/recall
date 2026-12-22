@@ -1,6 +1,10 @@
 package main
 
-import "context"
+import (
+	"context"
+	"os"
+	"strings"
+)
 
 // StreamingAdapter is an optional capability for adapters that can emit results
 // in batches. It lets indexing commit checkpoints as it goes — bounding memory
@@ -50,6 +54,47 @@ type batchEmitter struct {
 	maxSessions int
 	sessions    []Session
 	msgs        []Message
+	from        map[string]string // session id -> the log this scan took it from
+}
+
+// took records that this scan has sid from the log at path.
+func (b *batchEmitter) took(sid, path string) {
+	if sid == "" {
+		return
+	}
+	if b.from == nil {
+		b.from = map[string]string{}
+	}
+	b.from[sid] = path
+}
+
+// movedFrom returns the log this scan took sid from under another name, or
+// "": the log moved to path (archived, compressed, or back) while the scan
+// ran. Two logs that share an id and both stay on disk are not a move.
+func (b *batchEmitter) movedFrom(sid, path string) string {
+	old := b.from[sid]
+	if old == "" || old == path {
+		return ""
+	}
+	if _, err := os.Stat(old); err == nil && strings.TrimSuffix(old, ".zst") != strings.TrimSuffix(path, ".zst") {
+		return ""
+	}
+	return old
+}
+
+// retake prepares for a whole read of sid from path. When the log moved there
+// mid-scan, what was read under its old name goes in a batch of its own, as
+// ingest merges the messages one batch holds for a session, and the old
+// name's state goes, or a log that moves back would resume at a stale offset.
+// Call it before next has path's state: the flush saves next.
+func (b *batchEmitter) retake(sid, path string, next map[string]fileState) error {
+	old := b.movedFrom(sid, path)
+	b.took(sid, path)
+	if old == "" {
+		return nil
+	}
+	delete(next, old)
+	return b.flush()
 }
 
 // newBatchEmitter builds an emitter. maxSessions <= 0 uses the default; the

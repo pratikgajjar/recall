@@ -200,6 +200,7 @@ func (a *luaAdapter) ScanStream(ctx context.Context, prev string, emit EmitFunc)
 		prevSt, ok := prevMap[path]
 		if ok && prevSt.Size == size && prevSt.MTime == mtime {
 			nextMap[path] = prevSt // unchanged — keep the watermark, skip work
+			be.took(prevSt.SID, path)
 			return nil
 		}
 
@@ -218,7 +219,7 @@ func (a *luaAdapter) ScanStream(ctx context.Context, prev string, emit EmitFunc)
 		cancel()
 		L.SetContext(ctx)
 		return e
-	}, func() error { clear(prevMap); return be.flush() })
+	})
 	if err != nil {
 		return err
 	}
@@ -244,9 +245,10 @@ func (a *luaAdapter) streamWholeFile(L *lua.LState, mod *lua.LTable, path string
 // transform, resuming from the last byte offset when the file only grew.
 func (a *luaAdapter) streamLineFile(L *lua.LState, mod *lua.LTable, path string, size, mtime int64, prevSt fileState, hadPrev bool, nextMap map[string]fileState, be *batchEmitter) error {
 	// A .zst log has no file offset to resume at (openLog): read it whole.
-	if hadPrev && !zstLog(path) && prevSt.SID != "" && size > prevSt.Size && prevSt.Offset <= size {
+	if hadPrev && !zstLog(path) && prevSt.SID != "" && be.movedFrom(prevSt.SID, path) == "" && size > prevSt.Size && prevSt.Offset <= size {
 		p, err := a.callLine(L, mod, path, prevSt.Offset, prevSt.Idx, prevSt.SID, mtime/1e6, true)
 		if err == nil {
+			be.took(prevSt.SID, path)
 			nextMap[path] = fileState{Size: size, MTime: mtime, Offset: p.endOffset, Idx: p.nextIdx, SID: prevSt.SID}
 			if len(p.msgs) == 0 {
 				return nil // grew by non-message lines; nothing new to index
@@ -261,6 +263,11 @@ func (a *luaAdapter) streamLineFile(L *lua.LState, mod *lua.LTable, path string,
 	p, err := a.callLine(L, mod, path, 0, 0, "", mtime/1e6, true)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil // moved since the stat (see codex.go)
+	}
+	if p.sessID != "" && len(p.msgs) > 0 {
+		if err := be.retake(p.sessID, path, nextMap); err != nil {
+			return err
+		}
 	}
 	if err != nil && zstDamaged(err) && p.sessID != "" && len(p.msgs) > 0 {
 		// A .zst cut short: index what decoded, save no state (see codex.go).

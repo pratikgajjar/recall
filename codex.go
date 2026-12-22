@@ -90,7 +90,7 @@ func (a *CodexAdapter) ScanStream(ctx context.Context, prev string, emit EmitFun
 		})
 	}, func(path string, d fs.DirEntry) error {
 		return a.scanFile(ctx, path, d, prevMap, nextMap, be)
-	}, func() error { clear(prevMap); return be.flush() })
+	})
 	if err != nil {
 		return err
 	}
@@ -112,14 +112,16 @@ func (a *CodexAdapter) scanFile(ctx context.Context, path string, d fs.DirEntry,
 
 	if ok && prevSt.Size == size && prevSt.MTime == mtime {
 		nextMap[path] = prevSt
+		be.took(prevSt.SID, path)
 		return nil
 	}
 	// A compressed log cannot be resumed at a byte offset: the offset is in
 	// the decompressed stream, not in the file. Changed .zst files are
 	// reparsed in full; the size+mtime check above still skips them when
 	// they have not changed.
-	if !compressed && ok && prevSt.SID != "" && size > prevSt.Size && prevSt.Offset <= size {
+	if !compressed && ok && prevSt.SID != "" && be.movedFrom(prevSt.SID, path) == "" && size > prevSt.Size && prevSt.Offset <= size {
 		if p, e := a.parse(ctx, path, prevSt.Offset, prevSt.Idx, prevSt.SID, true); e == nil {
+			be.took(prevSt.SID, path)
 			nextMap[path] = fileState{Size: size, MTime: mtime, Offset: p.endOffset, Idx: p.nextIdx, SID: prevSt.SID}
 			if len(p.msgs) == 0 {
 				return nil // grew by non-message lines; nothing new to index
@@ -134,6 +136,11 @@ func (a *CodexAdapter) scanFile(ctx context.Context, path string, d fs.DirEntry,
 	p, e := a.parse(ctx, path, 0, 0, "", true)
 	if errors.Is(e, fs.ErrNotExist) {
 		return nil // moved since the stat: no state, so it is read when back
+	}
+	if p.sessID != "" && len(p.msgs) > 0 {
+		if err := be.retake(p.sessID, path, nextMap); err != nil {
+			return err
+		}
 	}
 	if e != nil && zstDamaged(e) && p.sessID != "" && len(p.msgs) > 0 {
 		// A .zst cut short (damaged, or a partial copy): index the messages
