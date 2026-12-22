@@ -1118,8 +1118,9 @@ func named(s string) []span {
 			}
 			return end - window
 		}
-		if v := s[i+m[4] : i+m[5]]; namedValue(s[i+m[2]:i+m[3]], v) == len(v) {
-			out = append(out, span{i + m[4], i + m[5]})
+		// The word may go on past the value: --token x;next, --token x|next.
+		if n := namedValue(s[i+m[2]:i+m[3]], s[i+m[4]:i+m[5]]); n > 0 {
+			out = append(out, span{i + m[4], i + m[4] + n})
 		}
 		return i + m[3]
 	})
@@ -1315,6 +1316,12 @@ func namedValue(name, v string) int {
 	if !strings.ContainsAny(value, "{[") { // the end of what holds it
 		value = strings.TrimRight(value, "}]")
 	}
+	fields := kind != password && strings.Contains(strings.TrimRight(value, "="), "=") && value[0] != '='
+	if fields { // an & before the = that ends base64 is part of it
+		if m := nextParam.FindStringIndex(value); m != nil {
+			value, n = value[:m[0]], m[0]
+		}
+	}
 	switch {
 	case !random(value) && (kind != password || len(value) < 6 || !strings.ContainsAny(value, "0123456789!@#%^&")),
 		reference(value) || placeholder(value) || kind != password && kebab.MatchString(value),
@@ -1322,8 +1329,7 @@ func namedValue(name, v string) int {
 		call.MatchString(rest[:min(len(rest), n+1)]),                                // f(a, …
 		// Authorization: AWS4-HMAC-SHA256 Credential=…: a scheme, not a value.
 		strings.HasPrefix(value, "AWS4-HMAC"),
-		// A spec, such as docker's --secret id=npm,src=.npmrc.
-		kind != password && strings.Contains(strings.TrimRight(value, "="), "=") && !strings.HasPrefix(value, "="):
+		fields && spec(value):
 		return 0
 	case n < maxNamed:
 		if kind == password && n < len(rest) && len(value) == n && strings.IndexByte(",;", rest[n]) >= 0 {
@@ -1336,6 +1342,19 @@ func namedValue(name, v string) int {
 	}
 	// A long one is judged by its start.
 	return at + len(until(rest, ends))
+}
+
+var (
+	nextParam = regexp.MustCompile(`&[\w.-]+=`) // a link's or a form's next name
+	notAlnum  = regexp.MustCompile(`[^A-Za-z0-9]+`)
+)
+
+// spec says v is fields, such as docker's --secret id=npm,src=.npmrc: what
+// stands before its first = is a name, not a credential run into the next one.
+func spec(v string) bool {
+	field, _, more := strings.Cut(strings.TrimRight(v, "="), "=")
+	return more && !generated(field) && !uuid.MatchString(field) &&
+		!slices.ContainsFunc(notAlnum.Split(field, -1), func(w string) bool { return len(w) >= 16 && random(w) })
 }
 
 type nameKind int

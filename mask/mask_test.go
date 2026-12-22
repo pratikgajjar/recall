@@ -261,11 +261,20 @@ func TestEncodedAndSplit(t *testing.T) {
 	}
 }
 
+// A link keeps the fields after its token.
+func TestLinkKeepsItsOtherFields(t *testing.T) {
+	const link = "https://x.dev/confirm?token=%s&source=email"
+	if got, want := Text(fmt.Sprintf(link, "Zq"+made(30, alnum, 16)), "<masked>"), fmt.Sprintf(link, "<masked>"); got != want {
+		t.Errorf("%q, want %q", got, want)
+	}
+}
+
 // Forms a review of this package got past it.
 func TestHiddenForms(t *testing.T) {
 	gh, pw := "ghp_"+made(1, alnum, 36), "Zq"+made(30, alnum, 16)
 	basic, ant := enc("x-access-token:"+gh), "sk-ant-api03-"+made(20, b64[:62], 95)
 	low := "a3" + made(32, alnum[26:], 14) + "9z"
+	camel := strings.NewReplacer("7", "x").Replace(made(79, alnum[:52], 32)) // no digit
 	_, body := pem("PRIVATE KEY")
 	for _, c := range []struct{ in, tok string }{
 		{"DOCKER_CONFIG_JSON_B64=" + basic, basic},
@@ -276,6 +285,13 @@ func TestHiddenForms(t *testing.T) {
 		{"«sk»" + ant[2:], ant}, {"«password»=" + pw, pw}, {"Authorization: «Basic» " + basic, basic},
 		{`password="!` + pw + `"`, pw}, {`password="$` + pw + `"`, pw}, {`password: '@` + pw + `'`, pw}, {`password="ab,` + pw + `"`, pw},
 		{"password=" + pw + ";x" + pw, pw}, {"password: $" + pw, pw},
+		{"aws_secret_access_key=" + made(6, b64[:62], 40) + "=AKIA" + made(6, caps, 16), made(6, b64[:62], 40)},
+		{"API_KEY=" + made(31, hexa, 32) + "=OTHER=1", made(31, hexa, 32)}, {"client_secret=" + pw + "=x y", pw},
+		{"secret=" + made(78, caps, 20) + "=" + gh, made(78, caps, 20)}, {"token: " + pw[:12] + "=on", pw[:12]}, {"token=" + camel + ":OTHER_KEY=on", camel},
+		{"x --token " + pw + ";next", pw}, {"x --token " + pw + "|next", pw}, {"x --api-key " + pw + "," + gh, pw}, {"x --password " + pw + ">out", pw},
+		{"client_secret=" + pw + "&grant_type=code2", pw}, {"token=" + low + "&a=b&c=d", low},
+		{"client_secret=" + pw + "&K2mN4pQ7rS=", pw}, {"client_secret=" + pw + "&K2mN4pQ7rS=", "K2mN4pQ7rS"}, {"API_KEY=aB3dE6g&" + pw + "=", pw},
+		{"{API_KEY=aB3dE6g&" + pw + "=}", pw}, {"API_KEY==aB3dE6g&" + pw + "=", pw}, {"API_KEY=019f3a7c-5d18-7c42-8b6e-2f90d1c4a7e3=on", "019f3a7c-5d18-7c42-8b6e"},
 		{"Cookie: a=b; session=" + pw + "; theme=dark", pw}, {"curl -H 'Cookie: sid=" + made(31, hexa, 64) + "; x=1'", made(31, hexa, 64)},
 		{"Set-Cookie: connect.sid=" + pw + "; Path=/", pw},
 		{"https://" + pw + "@github.com/a/b", pw}, {"https://" + pw + ":x-oauth-basic@github.com/a/b", pw},
@@ -363,6 +379,8 @@ func TestStays(t *testing.T) {
 		"sort_key=created_at_2 cache_key: user42profile primary_key=id1234567 token_url: https://a/b2",
 		"https://u:%3Csaved%3E@x.dev/a?sig=%3Csaved%3E&access_token=%3CTOKEN2%3E",
 		"docker build --secret id=npmrc2,src=.npmrc2 . --password-stdin registry1.example.com",
+		`printf 'Cookie: __Host-acme_fleet_session=%s\n' "$(cat f)"`, "https://x.dev/confirm?token=%3Csaved%3E&source=email2",
+		"x --token $TOKEN2;next --api-key=$(get key2)|y --secret name2,other --secret type=file2,src=/a api_key: LONG_SETTING_NAME_2=on",
 		"arn:aws:iam::210987654321:role/app-dev2 210987654321.dkr.ecr.us-west-2.amazonaws.com/x:v12",
 		"claude-opus-4-1-20250805 gpt-5.2-codex sk-learn 1.4.2 task-force-2024-planning-session",
 		"the regex gh[pousr]_ and the prefix ghp_ and github_pat_ or xoxb- or AKIA or sk-ant-",
