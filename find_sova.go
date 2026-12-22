@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"syscall"
@@ -29,7 +28,7 @@ type searcher struct {
 }
 
 func newSearcher(ix *Index) *searcher {
-	return &searcher{ix: ix, sova: newSovaStore(), seen: filepath.Join(filepath.Dir(defaultIndexPath()), "store-seen")}
+	return &searcher{ix: ix, sova: newSovaStore(), seen: defaultIndexPath() + ".store-seen"}
 }
 
 func (s *searcher) note(format string, args ...any) {
@@ -77,11 +76,10 @@ func (s *searcher) Search(query string, opts SearchOpts) ([]Hit, error) {
 		return local, nil
 	}
 	res, err := s.sova.search(context.Background(), query, opts)
-	if err != nil && opts.SessionID != "" && s.asksLocal(opts) {
-		return local, nil // a session on file, and no Sova: nothing is missing
-	}
-	if err != nil && !s.storeExpected() && nothingListens(err) {
-		return local, nil // no store at the default URL: the usual case
+	if err != nil && !s.storeExpected() && (nothingListens(err) || opts.SessionID != "" && s.asksLocal(opts)) {
+		// No store at the default URL, the usual case; or a session on file
+		// and no sign of a store it could have moved to.
+		return local, nil
 	}
 	if err != nil {
 		s.note("// pi sessions Sova keeps were not searched: Sova did not answer at %s (%v); RECALL_SOVA_URL=off stops asking", s.sova.URL, err)
@@ -225,8 +223,8 @@ func (s *searcher) storeExpected() bool {
 // markSeen records that the store at the default URL answered. Best effort:
 // without the marker, find only says less when that store is down.
 func (s *searcher) markSeen() {
-	if s.sova.Configured {
-		return
+	if !s.sova.atDefault() {
+		return // with the env unset, find would not ask this one
 	}
 	if _, err := os.Stat(s.seen); err != nil {
 		_ = os.WriteFile(s.seen, nil, 0o644)
@@ -239,7 +237,7 @@ func (s *searcher) markSeen() {
 // /search, a 5xx), or is slow to connect, is worth a note: its sessions are
 // missing.
 func nothingListens(err error) bool {
-	for _, e := range []error{syscall.ECONNREFUSED, syscall.ENETUNREACH, syscall.EHOSTUNREACH, syscall.EPERM, syscall.EACCES} {
+	for _, e := range []error{syscall.ECONNREFUSED, syscall.ENETUNREACH, syscall.EHOSTUNREACH, syscall.EAFNOSUPPORT, syscall.EPERM, syscall.EACCES} {
 		if errors.Is(err, e) {
 			return true
 		}

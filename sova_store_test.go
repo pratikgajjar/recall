@@ -228,11 +228,46 @@ func TestConfiguredStoreLeavesNoMarker(t *testing.T) {
 	}
 }
 
+// The env naming the default URL is the store a plain shell asks too: Sova
+// sets SOVA_URL so for its agents.
+func TestStoreAtDefaultURL(t *testing.T) {
+	for u, want := range map[string]bool{"": true, "http://127.0.0.1:7717/": true, "http://localhost:7717": true, "http://127.0.0.1:9000": false} {
+		t.Setenv("RECALL_SOVA_URL", "")
+		t.Setenv("SOVA_URL", u)
+		if got := newSovaStore().atDefault(); got != want {
+			t.Errorf("SOVA_URL=%q: atDefault = %v", u, got)
+		}
+	}
+}
+
+// A pi session on file may have moved to the store since it was indexed, so
+// --in says when that store is down.
+func TestFindInAMovedSessionSaysWhenTheStoreIsDown(t *testing.T) {
+	t.Setenv("RECALL_SOVA_URL", "")
+	t.Setenv("SOVA_URL", "")
+	ix := localIndex(t, "walrus in codex")
+	if err := ix.IngestBatch(context.Background(), "pi", []Session{{SourceID: storedID, Title: "moved", StartedAt: 1, MsgCount: 1}},
+		[]Message{{SourceID: storedID, Idx: 0, Role: "user", TS: 1, Text: "walrus in pi"}}); err != nil {
+		t.Fatal(err)
+	}
+	for expected, notes := range map[string]int{"": 0, "1": 1} {
+		if err := ix.SetMeta(metaStoreKeeps, expected); err != nil {
+			t.Fatal(err)
+		}
+		s := newSearcher(ix)
+		s.sova.URL = "http://127.0.0.1:1"
+		hits, err := s.Search("walrus", SearchOpts{Limit: 10, SessionID: "pi:" + storedID})
+		if err != nil || len(hits) != 1 || len(s.notes) != notes {
+			t.Errorf("store expected %q: hits = %+v, notes = %v, %v", expected, hits, s.notes, err)
+		}
+	}
+}
+
 func TestNothingListens(t *testing.T) {
 	wrap := func(e error) error {
 		return &url.Error{Op: "Get", URL: "x", Err: &net.OpError{Op: "dial", Err: os.NewSyscallError("connect", e)}}
 	}
-	for _, e := range []error{syscall.ECONNREFUSED, syscall.ENETUNREACH, syscall.EHOSTUNREACH, syscall.EPERM, syscall.EACCES} {
+	for _, e := range []error{syscall.ECONNREFUSED, syscall.ENETUNREACH, syscall.EHOSTUNREACH, syscall.EAFNOSUPPORT, syscall.EPERM, syscall.EACCES} {
 		if !nothingListens(wrap(e)) {
 			t.Errorf("%v: want no store", e)
 		}
@@ -370,8 +405,8 @@ func TestIndexLeavesPiToSova(t *testing.T) {
 
 // A session recall indexed from its file, then moved to Sova's store: what
 // it wrote since is found inside it (--in pi:<id>, --in .), from Sova, and
-// the old rows are not doubled. With Sova down, the file's rows answer
-// without a note.
+// the old rows are not doubled. With Sova down, the file's rows answer, with
+// a note: what the session wrote since is missing.
 func TestFindInsideASessionThatMovedToSova(t *testing.T) {
 	sova := newFakeSova(t)
 	t.Setenv("RECALL_SOVA_URL", sova.srv.URL)
@@ -402,7 +437,7 @@ func TestFindInsideASessionThatMovedToSova(t *testing.T) {
 	}
 	sova.down = true
 	s = newSearcher(ix)
-	if h, _ := s.Search("walrus", SearchOpts{SessionID: "pi:" + storedID, Limit: 10}); len(h) != 1 || len(s.notes) != 0 {
+	if h, _ := s.Search("walrus", SearchOpts{SessionID: "pi:" + storedID, Limit: 10}); len(h) != 1 || len(s.notes) != 1 {
 		t.Fatalf("Sova down: %+v, notes %v", h, s.notes)
 	}
 }

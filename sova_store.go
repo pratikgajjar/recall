@@ -35,13 +35,22 @@ type sovaStore struct {
 	URL    string
 	Client *http.Client
 	// Configured is true when RECALL_SOVA_URL or SOVA_URL named the store.
-	// With the default URL, a store that does not answer is not an error:
-	// most machines have none, so find says nothing about it.
+	// Most machines have none, so find is silent when nothing listens at the
+	// default URL, unless something else says a store is expected
+	// (searcher.storeExpected).
 	Configured bool
 }
 
+const defaultSovaURL = "http://127.0.0.1:7717"
+
+// atDefault reports whether the store is the one a shell with no env asks.
+// The env can name it too: Sova sets SOVA_URL to it for the agents it runs.
+func (s *sovaStore) atDefault() bool {
+	return !s.Configured || s.URL == defaultSovaURL || s.URL == "http://localhost:7717"
+}
+
 // newSovaStore is Sova on this machine: RECALL_SOVA_URL, else SOVA_URL, else
-// http://127.0.0.1:7717. "off" in either reads files only.
+// defaultSovaURL. "off" in the one that counts reads files only.
 func newSovaStore() *sovaStore {
 	u := os.Getenv("RECALL_SOVA_URL")
 	if u == "" {
@@ -52,7 +61,7 @@ func newSovaStore() *sovaStore {
 	}
 	configured := u != ""
 	if u == "" {
-		u = "http://127.0.0.1:7717"
+		u = defaultSovaURL
 	}
 	return &sovaStore{URL: strings.TrimRight(u, "/"), Client: &http.Client{Timeout: 2 * time.Minute}, Configured: configured}
 }
