@@ -360,7 +360,7 @@ var (
 	// or ?, which a port does not: http://host:3000?email=a@b has none.
 	userinfo = regexp.MustCompile(`^://([^\s/:@"'<>|]*):([^\s/@"'<>|]+)@[^\s@]`)
 	scheme   = regexp.MustCompile(`^(?i:asic|earer)(?:\s|\\?["'\x60]|\+|%20|:)+([\w.~+/%=-]+(?:\r?\n[ \t]*[A-Za-z0-9+/=]+)*)`)
-	curlUser = regexp.MustCompile(`^(?:-u|-user)[ =]*["']?[^\s:"']+:([^\s"']+)`)
+	curlUser = regexp.MustCompile(`^(?:-u|-user)[ =]*["']?[^\s:"'+%(${]+:([^\s"']+)`)
 	flag     = regexp.MustCompile(`^--([A-Za-z][\w-]*)[ \t]+["']?([^\s"']+)`)
 	words    = regexp.MustCompile(`\w{6,}`)
 	port     = regexp.MustCompile(`^\d{1,5}(?:[?#]|$)`)
