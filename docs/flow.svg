@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 476" width="960" height="476" role="img" aria-labelledby="t d">
 <title id="t">How recall works</title>
-<desc id="d">recall index reads new lines from pi, Claude Code, Codex, Cursor and Lua plugin sources into a local SQLite FTS5 index. recall find searches the index. recall show reads the full session again from its source.</desc>
+<desc id="d">recall index reads new lines from pi and Codex, and through plugins from Claude Code, Cursor and your own data, into a local SQLite FTS5 index. recall find searches the index. recall show reads the full session again from its source.</desc>
 <style>@media (prefers-reduced-motion: reduce) { .dot { display: none } }</style>
 <rect width="960" height="476" rx="12" fill="#0d1117"/>
 <text x="24" y="38" fill="#e6edf3" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="17" font-weight="600">How recall works</text>
@@ -9,20 +9,20 @@
 <text x="38" y="103" fill="#8b949e" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11">~/.pi/agent/sessions</text>
 <path d="M220,87 C262,87 258,210 300,210" fill="none" stroke="#30363d" stroke-width="1.5"/>
 <rect x="24" y="122" width="196" height="46" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.5"></rect>
-<text x="38" y="146" fill="#f0a46c" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" font-weight="700">Claude Code</text>
-<text x="38" y="161" fill="#8b949e" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11">~/.claude/projects</text>
+<text x="38" y="146" fill="#79c0ff" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" font-weight="700">Codex</text>
+<text x="38" y="161" fill="#8b949e" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11">~/.codex/sessions</text>
 <path d="M220,145 C262,145 258,210 300,210" fill="none" stroke="#30363d" stroke-width="1.5"/>
 <rect x="24" y="180" width="196" height="46" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.5"></rect>
-<text x="38" y="204" fill="#79c0ff" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" font-weight="700">Codex</text>
-<text x="38" y="219" fill="#8b949e" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11">~/.codex/sessions</text>
+<text x="38" y="204" fill="#f0a46c" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" font-weight="700">Claude Code</text>
+<text x="38" y="219" fill="#8b949e" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11">through a plugin</text>
 <path d="M220,203 C262,203 258,210 300,210" fill="none" stroke="#30363d" stroke-width="1.5"/>
 <rect x="24" y="238" width="196" height="46" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.5"></rect>
 <text x="38" y="262" fill="#d2a8ff" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" font-weight="700">Cursor</text>
-<text x="38" y="277" fill="#8b949e" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11">state.vscdb, read-only</text>
+<text x="38" y="277" fill="#8b949e" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11">through a plugin</text>
 <path d="M220,261 C262,261 258,210 300,210" fill="none" stroke="#30363d" stroke-width="1.5"/>
 <rect x="24" y="296" width="196" height="46" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.5"></rect>
-<text x="38" y="320" fill="#8b949e" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" font-weight="700">Lua plugins</text>
-<text x="38" y="335" fill="#8b949e" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11">~/.recall/plugins</text>
+<text x="38" y="320" fill="#8b949e" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" font-weight="700">Your own data</text>
+<text x="38" y="335" fill="#8b949e" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11">through a Lua plugin</text>
 <path d="M220,319 C262,319 258,210 300,210" fill="none" stroke="#30363d" stroke-width="1.5"/>
 <rect x="300" y="148" width="200" height="124" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.5"><animate attributeName="stroke" dur="8s" repeatCount="indefinite"
     values="#30363d;#30363d;#e3b341;#e3b341;#30363d;#30363d" keyTimes="0.000;0.300;0.310;0.420;0.430;1.000"/></rect>
@@ -57,13 +57,13 @@
   <animate attributeName="opacity" dur="8s" repeatCount="indefinite"
     values="0;0;1;1;0;0" keyTimes="0.000;0.019;0.020;0.160;0.161;1.000"/>
 </circle>
-<circle class="dot" r="5" fill="#f0a46c" opacity="0">
+<circle class="dot" r="5" fill="#79c0ff" opacity="0">
   <animateMotion dur="8s" repeatCount="indefinite" path="M220,145 C262,145 258,210 300,210"
     calcMode="linear" keyPoints="0;0;1;1" keyTimes="0.000;0.070;0.210;1.000"/>
   <animate attributeName="opacity" dur="8s" repeatCount="indefinite"
     values="0;0;1;1;0;0" keyTimes="0.000;0.069;0.070;0.210;0.211;1.000"/>
 </circle>
-<circle class="dot" r="5" fill="#79c0ff" opacity="0">
+<circle class="dot" r="5" fill="#f0a46c" opacity="0">
   <animateMotion dur="8s" repeatCount="indefinite" path="M220,203 C262,203 258,210 300,210"
     calcMode="linear" keyPoints="0;0;1;1" keyTimes="0.000;0.120;0.260;1.000"/>
   <animate attributeName="opacity" dur="8s" repeatCount="indefinite"

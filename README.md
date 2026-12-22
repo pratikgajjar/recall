@@ -159,7 +159,7 @@ You can put a flag anywhere on the command line.
 | `--repo PATH` | Search one project and its subfolders. `.` is the Git repository of the current directory. |
 | `--in SESSION-ID` | Search one session. `.` is the current pi session. |
 | `--after WHEN`, `--since WHEN` | Messages said after WHEN (sessions active since then, with no query): `7d`, `YYYY-MM-DD` or epoch milliseconds. |
-| `--before WHEN` | Messages said before WHEN. |
+| `--before WHEN` | Messages said before WHEN (sessions started before then, with no query). |
 | `--tag source:<id>` | One source, for example `source:pi` or `source:docs`. Tags written before v0.13.0 also still filter. |
 | `--context N` | Show N messages before and after each hit. |
 | `--limit N` | Show at most N hits. The default is 30. |
@@ -171,8 +171,9 @@ own transcript holds the words just typed. Search it with `--in .`.
 A first word that is not a command is an error, not a search: `recall flaky`
 fails and names `recall find flaky`. A query with spaces still searches.
 
-Text output ends with `next:` and `prev:` lines. Each line is a complete
-command for the next page of results.
+Text output ends with `next:` and `prev:` lines. In a list of hits each is a
+complete command for the next page. In `show` and `--context` it is the
+`--range` to add.
 
 If `--repo` or a time flag removes all hits, recall says so. It also gives
 the newest hit outside the filter and the command without the filter:
@@ -202,14 +203,14 @@ Some sessions have thousands of messages. Do not read all of them.
 
 Each message has a `## N role` header, so each part of a session shows its
 position. Output has limits. A session with more than 200 messages shows the
-outline first. A read stops at 20,000 characters and tells you the next
+outline first. A read stops at about 20,000 bytes and tells you the next
 range. A tool result stops at 600 bytes. Use `--tool-chars 0` to see all
 of it.
 
 ### Tokens and cost
 
 `recall stats` shows sessions, messages, tokens and cost by source, project
-and model.
+and model. This sample leaves out the total and the `… N more` lines.
 
 ```
 $ recall stats --projects 2 --models 3
@@ -451,8 +452,8 @@ makes any text source searchable.
   sessions it keeps. When nothing listens there and no store ever answered,
   recall goes on without a message. When one that you set or used before does
   not answer, `find` ends with a note that its sessions were not searched.
-  `RECALL_SOVA_URL` (or `SOVA_URL`) sets another address, and
-  `RECALL_SOVA_URL=off` turns the request off. By default recall sends nothing
+  `RECALL_SOVA_URL` (or `SOVA_URL`) sets another address, such as
+  `http://127.0.0.1:7717`, and `RECALL_SOVA_URL=off` turns the request off. By default recall sends nothing
   off the machine.
 - **Platforms.** Release binaries are for macOS and Linux. Windows is not
   built or tested.

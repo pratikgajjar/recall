@@ -19,10 +19,10 @@ SANS = "-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif"
 
 SOURCES = [
     ("pi", "~/.pi/agent/sessions", "#7ee787"),
-    ("Claude Code", "~/.claude/projects", "#f0a46c"),
     ("Codex", "~/.codex/sessions", "#79c0ff"),
-    ("Cursor", "state.vscdb, read-only", "#d2a8ff"),
-    ("Lua plugins", "~/.recall/plugins", "#8b949e"),
+    ("Claude Code", "through a plugin", "#f0a46c"),
+    ("Cursor", "through a plugin", "#d2a8ff"),
+    ("Your own data", "through a Lua plugin", "#8b949e"),
 ]
 
 
@@ -110,8 +110,8 @@ def flow() -> str:
     parts.append(caption("4. recall show reads the full session from its source", .72, 1))
 
     return svg(476, "How recall works",
-               "recall index reads new lines from pi, Claude Code, Codex, Cursor and Lua plugin sources"
-               " into a local SQLite FTS5 index. recall find searches the index. recall show reads the"
+               "recall index reads new lines from pi and Codex, and through plugins from Claude Code, Cursor"
+               " and your own data, into a local SQLite FTS5 index. recall find searches the index. recall show reads the"
                " full session again from its source.", parts)
 
 
