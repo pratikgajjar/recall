@@ -105,7 +105,7 @@ func (a *CodexAdapter) scanFile(ctx context.Context, path string, d fs.DirEntry,
 	}
 	st, statErr := d.Info()
 	if statErr != nil {
-		return nil // moved since it was listed
+		return errMoved
 	}
 	size, mtime := st.Size(), st.ModTime().UnixNano()
 	prevSt, ok := prevMap[path]
@@ -135,7 +135,16 @@ func (a *CodexAdapter) scanFile(ctx context.Context, path string, d fs.DirEntry,
 
 	p, e := a.parse(ctx, path, 0, 0, "", true)
 	if errors.Is(e, fs.ErrNotExist) {
-		return nil // moved since the stat: no state, so it is read when back
+		return errMoved
+	}
+	next := fileState{Size: size, MTime: mtime, Offset: p.endOffset, Idx: p.nextIdx, SID: p.sessID}
+	if compressed {
+		next.Offset = 0 // see above: a stream offset is not a file offset
+	}
+	if e == nil && p.sessID != "" && len(p.msgs) > 0 && be.indexed(p.sessID, path, next, prevMap) {
+		nextMap[path] = next
+		be.took(p.sessID, path)
+		return nil
 	}
 	if p.sessID != "" && len(p.msgs) > 0 {
 		if err := be.retake(p.sessID, path, nextMap); err != nil {
@@ -154,11 +163,7 @@ func (a *CodexAdapter) scanFile(ctx context.Context, path string, d fs.DirEntry,
 		nextMap[path] = fileState{Size: size, MTime: mtime}
 		return nil
 	}
-	endOffset := p.endOffset
-	if compressed {
-		endOffset = 0 // see above: a stream offset is not a file offset
-	}
-	nextMap[path] = fileState{Size: size, MTime: mtime, Offset: endOffset, Idx: p.nextIdx, SID: p.sessID}
+	nextMap[path] = next
 	return be.add(p.session(p.sessID), p.msgs)
 }
 

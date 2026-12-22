@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -106,9 +108,9 @@ func TestCodexArchiveMoveKeepsOneSession(t *testing.T) {
 	if err := os.Rename(filepath.Join(live, name), filepath.Join(archived, name)); err != nil {
 		t.Fatal(err)
 	}
-	ss, mm, _, err = ad.Scan(ctx, ckpt)
-	if err != nil || len(ss) != 1 || ss[0].Source != "codex" || ss[0].SourceID != "sess-zst-1" {
-		t.Fatalf("rescan after archive = %+v, %v", ss, err)
+	ss, mm, ckpt, err = ad.Scan(ctx, ckpt)
+	if err != nil || len(ss) != 0 || !strings.Contains(ckpt, archived) || strings.Contains(ckpt, live) {
+		t.Fatalf("rescan after archive = %+v, %v, state %s; want nothing new, and the new name in the state", ss, err, ckpt)
 	}
 	if err := ix.IngestBatch(ctx, "codex", ss, mm); err != nil {
 		t.Fatal(err)
@@ -331,6 +333,85 @@ func TestScanIndexesAMovingSessionOnce(t *testing.T) {
 					t.Errorf("moved at %d points only", moved)
 				}
 			})
+		}
+	}
+}
+
+// Several logs can carry one session id: a reverted thread keeps its old log,
+// and a subagent's is indexed under its parent's id. Compressing or archiving
+// the one Codex is done with leaves the session as the index has it. Read as a
+// new log, it replaced the title and every message of the one in use.
+func TestMovingAColdLogKeepsTheSession(t *testing.T) {
+	const old, cur = "rollout-2026-05-01T10-00-00-s1.jsonl", "rollout-2026-05-20T10-00-00-s1_r2.jsonl"
+	day := func(d int) time.Time { return time.Date(2026, 5, d, 10, 0, 0, 0, time.UTC) }
+	for _, kind := range []string{"go", "lua"} {
+		for _, to := range []string{"live/" + old + ".zst", "archived/" + old} {
+			for _, upgrade := range []bool{false, true} { // upgrade: no state for the old log, as recall never read this form
+				t.Run(fmt.Sprintf("%s/%s/upgrade=%v", kind, to, upgrade), func(t *testing.T) {
+					root := t.TempDir()
+					live, archived := filepath.Join(root, "live"), filepath.Join(root, "archived")
+					if err := os.MkdirAll(archived, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					stamp := func(path string, d int) {
+						if err := os.Chtimes(path, day(d), day(d)); err != nil {
+							t.Fatal(err)
+						}
+					}
+					writeLines(t, filepath.Join(live, old), codexMeta("s1", "/w", "2026-05-01T10:00:00Z"),
+						codexMsg("user", "old alpha", "2026-05-01T10:00:00Z"), codexMsg("user", "old beta", "2026-05-01T10:01:00Z"))
+					stamp(filepath.Join(live, old), 1)
+					var ad StreamingAdapter = &CodexAdapter{Root: live, More: []string{archived}}
+					if kind == "lua" {
+						l := luaAdapterFor(t, "plugins/codex.lua", live)
+						l.man.roots, l.batchSessions = []string{live, archived}, 0
+						ad = l
+					}
+					ix, ckpt := newTestIndex(t), ""
+					scan := func(title string, want int) {
+						t.Helper()
+						if err := ad.ScanStream(context.Background(), ckpt, func(ss []Session, mm []Message, next string) error {
+							ckpt = next
+							return ix.IngestBatch(context.Background(), "codex", ss, mm)
+						}); err != nil {
+							t.Fatal(err)
+						}
+						var got string
+						var n int
+						if err := ix.DB().QueryRow(`SELECT title, msg_count FROM sessions`).Scan(&got, &n); err != nil || got != title || n != want {
+							t.Fatalf("title = %q, msg_count = %d, %v; want %q, %d", got, n, err, title, want)
+						}
+					}
+					scan("old alpha", 2)
+					writeLines(t, filepath.Join(live, cur), codexMeta("s1", "/w", "2026-05-20T10:00:00Z"),
+						codexMsg("user", "current gamma", "2026-05-20T10:00:00Z"), codexMsg("user", "current delta", "2026-05-20T10:01:00Z"), codexMsg("user", "current epsilon", "2026-05-20T10:02:00Z"))
+					stamp(filepath.Join(live, cur), 20)
+					scan("current gamma", 3)
+					if upgrade {
+						m := parseFileCkpt(ckpt)
+						delete(m, filepath.Join(live, old))
+						ckpt = encodeFileCkpt(m)
+					}
+					data, err := os.ReadFile(filepath.Join(live, old))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if strings.HasSuffix(to, ".zst") {
+						data = zstCompress(t, data)
+					}
+					if err := os.WriteFile(filepath.Join(root, to), data, 0o644); err != nil {
+						t.Fatal(err)
+					}
+					stamp(filepath.Join(root, to), 1) // Codex keeps the time
+					if err := os.Remove(filepath.Join(live, old)); err != nil {
+						t.Fatal(err)
+					}
+					scan("current gamma", 3)
+					appendLines(t, filepath.Join(live, cur), codexMsg("user", "current zeta", "2026-05-20T10:03:00Z"))
+					stamp(filepath.Join(live, cur), 21)
+					scan("current gamma", 4)
+				})
+			}
 		}
 	}
 }

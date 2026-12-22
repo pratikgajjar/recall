@@ -194,7 +194,7 @@ func (a *luaAdapter) ScanStream(ctx context.Context, prev string, emit EmitFunc)
 	err = scanTwice(walk, func(path string, d fs.DirEntry) error {
 		st, sErr := d.Info()
 		if sErr != nil {
-			return nil
+			return errMoved
 		}
 		size, mtime := st.Size(), st.ModTime().UnixNano()
 		prevSt, ok := prevMap[path]
@@ -212,7 +212,7 @@ func (a *luaAdapter) ScanStream(ctx context.Context, prev string, emit EmitFunc)
 		var e error
 		switch a.man.kind {
 		case "line":
-			e = a.streamLineFile(L, mod, path, size, mtime, prevSt, ok, nextMap, be)
+			e = a.streamLineFile(L, mod, path, size, mtime, prevMap, nextMap, be)
 		default: // "file"
 			e = a.streamWholeFile(L, mod, path, size, mtime, nextMap, be)
 		}
@@ -243,7 +243,8 @@ func (a *luaAdapter) streamWholeFile(L *lua.LState, mod *lua.LTable, path string
 
 // streamLineFile parses a JSONL file line-by-line via the plugin's line()
 // transform, resuming from the last byte offset when the file only grew.
-func (a *luaAdapter) streamLineFile(L *lua.LState, mod *lua.LTable, path string, size, mtime int64, prevSt fileState, hadPrev bool, nextMap map[string]fileState, be *batchEmitter) error {
+func (a *luaAdapter) streamLineFile(L *lua.LState, mod *lua.LTable, path string, size, mtime int64, prevMap, nextMap map[string]fileState, be *batchEmitter) error {
+	prevSt, hadPrev := prevMap[path]
 	// A .zst log has no file offset to resume at (openLog): read it whole.
 	if hadPrev && !zstLog(path) && prevSt.SID != "" && be.movedFrom(prevSt.SID, path) == "" && size > prevSt.Size && prevSt.Offset <= size {
 		p, err := a.callLine(L, mod, path, prevSt.Offset, prevSt.Idx, prevSt.SID, mtime/1e6, true)
@@ -262,7 +263,16 @@ func (a *luaAdapter) streamLineFile(L *lua.LState, mod *lua.LTable, path string,
 
 	p, err := a.callLine(L, mod, path, 0, 0, "", mtime/1e6, true)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil // moved since the stat (see codex.go)
+		return errMoved
+	}
+	next := fileState{Size: size, MTime: mtime, Offset: p.endOffset, Idx: p.nextIdx, SID: p.sessID}
+	if zstLog(path) {
+		next.Offset = 0
+	}
+	if err == nil && p.sessID != "" && len(p.msgs) > 0 && be.indexed(p.sessID, path, next, prevMap) {
+		nextMap[path] = next
+		be.took(p.sessID, path)
+		return nil
 	}
 	if p.sessID != "" && len(p.msgs) > 0 {
 		if err := be.retake(p.sessID, path, nextMap); err != nil {
@@ -278,11 +288,7 @@ func (a *luaAdapter) streamLineFile(L *lua.LState, mod *lua.LTable, path string,
 		nextMap[path] = fileState{Size: size, MTime: mtime}
 		return nil
 	}
-	off := p.endOffset
-	if zstLog(path) {
-		off = 0
-	}
-	nextMap[path] = fileState{Size: size, MTime: mtime, Offset: off, Idx: p.nextIdx, SID: p.sessID}
+	nextMap[path] = next
 	return be.add(p.session(a.man.id, p.sessID), p.msgs)
 }
 

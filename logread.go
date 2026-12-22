@@ -80,6 +80,10 @@ func supersededZst(path string) bool {
 	return err == nil
 }
 
+// errMoved is a log that was gone when a scan came to read it. It keeps no
+// state and is not visited, so it is read when it is back under that name.
+var errMoved = errors.New("the log moved")
+
 // scanTwice runs visit over the logs walk lists, then over those a second
 // listing adds. A tool can compress, decompress or archive a log while the
 // first listing runs: gone under one name before recall reads it, there under
@@ -92,11 +96,12 @@ func scanTwice(walk func(fn func(path string, d fs.DirEntry) error) error, visit
 			if visited[path] || supersededZst(path) {
 				return nil
 			}
-			if _, err := d.Info(); err != nil {
-				return nil // gone since it was listed: not visited
+			err := visit(path, d)
+			visited[path] = err != errMoved
+			if err == errMoved {
+				return nil
 			}
-			visited[path] = true
-			return visit(path, d)
+			return err
 		}); err != nil {
 			return err
 		}
