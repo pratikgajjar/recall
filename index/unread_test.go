@@ -87,6 +87,16 @@ func TestASearchReadsPastAPoolItCannotShow(t *testing.T) {
 		}
 	}
 
+	// Rows of a session that is gone take no place either.
+	add(ix, 300, "gone", 2*day, "x", "beta beta")
+	add(ix, 10, "here", 2*day, "x", "beta one two three")
+	if _, err := ix.db.Exec("DELETE FROM sessions WHERE id LIKE 'pi:gone%'"); err != nil {
+		t.Fatal(err)
+	}
+	if hits, err := ix.Search("beta", SearchOpts{Before: 100 * day}); err != nil || len(hits) != 10 {
+		t.Errorf("%d hits, %v; want the 10 whose session is there", len(hits), err)
+	}
+
 	// Of equal matches, the newest.
 	ix = newTestIndex(t)
 	add(ix, 1000, "s", day, "x", "continue")
