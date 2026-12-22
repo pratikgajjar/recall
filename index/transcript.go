@@ -66,14 +66,14 @@ func clipToolBody(body string, limit int) string {
 	if limit <= 0 || len(body) <= limit {
 		return body
 	}
-	cut := body[:limit]
+	cut := ClipUTF8(body, limit)
 	// Prefer a line boundary so we never end mid-token.
 	if nl := strings.LastIndexByte(cut, '\n'); nl > limit/2 {
 		cut = cut[:nl]
 	}
 	dropped := len(body) - len(cut)
 	lines := strings.Count(body[len(cut):], "\n")
-	return fmt.Sprintf("%s\n… [%d chars, %d lines elided — --tool-chars 0 for all]",
+	return fmt.Sprintf("%s\n… [%d bytes, %d lines elided — --tool-chars 0 for all]",
 		cut, dropped, lines)
 }
 
@@ -678,13 +678,22 @@ func ApplyBigSessionCap(opts TranscriptOpts, msgCount int) (TranscriptOpts, stri
 
 // ClipUTF8 cuts s to at most n bytes without splitting a multi-byte
 // character. A plain s[:n] can end mid-rune, which leaves a broken character in
-// a stored title or printed outline for anything that is not ASCII.
+// a stored title or printed outline for anything that is not ASCII. Bytes that
+// are not UTF-8 have no character to keep whole: those are cut at n.
 func ClipUTF8(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
 	if len(s) <= n {
 		return s
 	}
-	for n > 0 && !utf8.RuneStart(s[n]) {
-		n--
+	for i := n - 1; i >= 0 && i > n-utf8.UTFMax; i-- {
+		if utf8.RuneStart(s[i]) {
+			if _, size := utf8.DecodeRuneInString(s[i:]); i+size > n {
+				return s[:i] // the character runs past n
+			}
+			break
+		}
 	}
 	return s[:n]
 }
@@ -756,9 +765,25 @@ func ShortProject(p string) string {
 	return p
 }
 
+// Truncate caps s at n characters (runes, not bytes), the last one "…" when
+// it cuts. A byte cut split CJK titles and paths mid-character. An emoji or
+// flag made of several runes can still lose its tail.
 func Truncate(s string, n int) string {
-	if len(s) <= n {
+	if n <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= n {
 		return s
 	}
-	return s[:n-1] + "…"
+	if n == 1 {
+		return "…"
+	}
+	count := 0
+	for i := range s {
+		if count == n-1 {
+			return s[:i] + "…"
+		}
+		count++
+	}
+	return s
 }

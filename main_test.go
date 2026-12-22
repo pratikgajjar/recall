@@ -6,6 +6,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
+
+	lua "github.com/yuin/gopher-lua"
 )
 
 // --json used to silently swallow --context, so a caller asking for context got
@@ -49,5 +52,22 @@ func TestRemovedMCPSubcommandSaysSo(t *testing.T) {
 	out, _ = cmd.CombinedOutput()
 	if strings.Contains(string(out), "was removed") {
 		t.Errorf("`recall find mcp` hit the removal notice instead of searching: %s", out)
+	}
+}
+
+// recall.truncate cut at a byte offset, so a plugin title could end
+// mid-character. It still caps bytes, at the last whole character.
+func TestLuaTruncatePreservesUTF8(t *testing.T) {
+	L := lua.NewState()
+	defer L.Close()
+	L.SetGlobal("truncate", L.NewFunction(luaTruncate))
+	s := "磁盘清理方案"
+	// 7 bytes lands inside the 3rd rune (bytes 6..8): back off to byte 6.
+	if err := L.DoString(`out = truncate("` + s + `", 7)`); err != nil {
+		t.Fatalf("lua truncate: %v", err)
+	}
+	got := L.GetGlobal("out").String()
+	if !utf8.ValidString(got) || got != "磁盘" {
+		t.Fatalf("luaTruncate = %q (%x), want %q", got, got, "磁盘")
 	}
 }
