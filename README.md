@@ -221,6 +221,8 @@ pi      100       2000      10.0M   $10.00  (all)
         20        500       3.0M    $3.00     ~/code/shop-api
         10        400       2.0M    $2.00     ~/code/web
 codex   50        1000      5.0M    -       (all)
+        15        300       1.5M    -         ~/code/shop-api
+        10        200       1.0M    -         ~/code/web
 
 MODEL          SOURCE  SESSIONS  TOKENS  CACHED  COST
 example-large  pi      60        6.0M    50%     $8.00

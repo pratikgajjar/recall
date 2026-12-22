@@ -1926,8 +1926,8 @@ func (ix *Index) Stats(opts SearchOpts) ([]StatRow, error) {
 
 // ModelStats rolls usage up by model. Sessions whose source never records a
 // model still land here under "(unknown)" — dropping them hid real usage
-// (every codex session, ~771M tokens) from a table that is supposed to
-// account for all of it.
+// (every codex session, then) from a table that is supposed to account for all
+// of it.
 func (ix *Index) ModelStats(opts SearchOpts) ([]ModelRow, error) {
 	where := []string{"1=1"}
 	var args []any
