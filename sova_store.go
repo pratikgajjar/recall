@@ -41,14 +41,14 @@ type sovaStore struct {
 }
 
 // newSovaStore is Sova on this machine: RECALL_SOVA_URL, else SOVA_URL, else
-// http://127.0.0.1:7717. RECALL_SOVA_URL=off reads files only.
+// http://127.0.0.1:7717. "off" in either reads files only.
 func newSovaStore() *sovaStore {
 	u := os.Getenv("RECALL_SOVA_URL")
-	if u == "off" {
-		return nil
-	}
 	if u == "" {
 		u = os.Getenv("SOVA_URL")
+	}
+	if u == "off" {
+		return nil
 	}
 	configured := u != ""
 	if u == "" {

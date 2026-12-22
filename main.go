@@ -594,6 +594,9 @@ func runIndex(args []string) error {
 			fmt.Printf("\r\033[K  %-7s error: %v\n", ad.ID(), scanErr)
 			continue
 		}
+		if pa, ok := ad.(*PiAdapter); ok && pa.sawStored {
+			_ = ix.SetMeta(metaStoreKeeps, "1")
+		}
 		grand += nSess
 		pruned := 0
 		if *prune {

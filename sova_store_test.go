@@ -186,6 +186,43 @@ func TestFindWithNoStoreIsSilent(t *testing.T) {
 	}
 }
 
+// A machine whose pi sessions a store keeps (.jsonl.stored files seen while
+// indexing) gets the note when that store is down, with no env set: Sova's
+// own CLI uses the default URL without one.
+func TestFindWithStoredSessionsAndStoreDownSaysSo(t *testing.T) {
+	t.Setenv("RECALL_SOVA_URL", "")
+	t.Setenv("SOVA_URL", "")
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "x_"+storedID+".jsonl.stored"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ad := &PiAdapter{Root: root}
+	if _, _, _, err := ad.Scan(context.Background(), ""); err != nil || !ad.sawStored {
+		t.Fatalf("scan: sawStored=%v err=%v", ad.sawStored, err)
+	}
+	ix := localIndex(t, "walrus in codex")
+	if err := ix.SetMeta(metaStoreKeeps, "1"); err != nil {
+		t.Fatal(err)
+	}
+	s := newSearcher(ix)
+	s.sova.URL = "http://127.0.0.1:1" // the default URL, store down
+	if _, err := s.Search("walrus", SearchOpts{Limit: 10}); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.notes) != 1 || !strings.Contains(s.notes[0], "Sova did not answer") {
+		t.Fatalf("notes = %v", s.notes)
+	}
+}
+
+// SOVA_URL=off turns the store off as RECALL_SOVA_URL=off does.
+func TestSovaURLOffTurnsTheStoreOff(t *testing.T) {
+	t.Setenv("RECALL_SOVA_URL", "")
+	t.Setenv("SOVA_URL", "off")
+	if st := newSovaStore(); st != nil {
+		t.Fatalf("store = %+v, want nil", st)
+	}
+}
+
 // A store at the default URL that answers with an error (an old Sova with
 // no /search) still gets its note: only a failed connect is silent.
 func TestFindWithUnconfiguredStoreErrorSaysSo(t *testing.T) {

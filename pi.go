@@ -27,6 +27,9 @@ type PiAdapter struct {
 	// Skip is a directory under the roots not to index: the copies an
 	// older Sova wrote of its stored sessions.
 	Skip string
+	// sawStored is set when a walk passes a .jsonl.stored file: a session
+	// store keeps this machine's pi sessions, so find must say when it is down.
+	sawStored bool
 	// batchSessions caps sessions per ingest batch (0 = default). Test-only.
 	batchSessions int
 }
@@ -50,6 +53,9 @@ func (a *PiAdapter) walk(fn func(path string, d fs.DirEntry) error) error {
 		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 			if err == nil && d.IsDir() && a.Skip != "" && path == a.Skip {
 				return filepath.SkipDir
+			}
+			if err == nil && !d.IsDir() && strings.HasSuffix(d.Name(), ".jsonl.stored") {
+				a.sawStored = true
 			}
 			if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".jsonl") {
 				return nil

@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/pratikgajjar/recall/index"
@@ -73,7 +73,7 @@ func (s *searcher) Search(query string, opts SearchOpts) ([]Hit, error) {
 	if err != nil && opts.SessionID != "" && s.asksLocal(opts) {
 		return local, nil // a session on file, and no Sova: nothing is missing
 	}
-	if err != nil && !s.sova.Configured && nothingListens(err) {
+	if err != nil && !s.storeExpected() && nothingListens(err) {
 		return local, nil // no store at the default URL: the usual case
 	}
 	if err != nil {
@@ -197,10 +197,20 @@ func leaveToSova(ctx context.Context, ix *Index) error {
 	return ix.SetMeta(metaLeftToSova, "1")
 }
 
-// nothingListens reports whether err is a failed connect: no store at that
+// metaStoreKeeps marks an index that saw pi sessions a store keeps (files
+// renamed .jsonl.stored): this machine has a store, configured or not.
+const metaStoreKeeps = "store_keeps_pi"
+
+// storeExpected reports whether this machine has a session store: one named
+// in the env, or stored sessions seen while indexing. Sova's own CLI uses the
+// default URL with no env set, so the env alone misses its users.
+func (s *searcher) storeExpected() bool {
+	return s.sova.Configured || s.ix.GetMeta(metaStoreKeeps) != ""
+}
+
+// nothingListens reports whether err is a refused connect: no store at that
 // address. A store that answers with an error (an old Sova without /search,
-// a 5xx) is worth a note even at the default URL: its sessions are missing.
+// a 5xx), or is slow to connect, is worth a note: its sessions are missing.
 func nothingListens(err error) bool {
-	var op *net.OpError
-	return errors.As(err, &op) && op.Op == "dial"
+	return errors.Is(err, syscall.ECONNREFUSED)
 }
