@@ -218,7 +218,7 @@ func (a *luaAdapter) ScanStream(ctx context.Context, prev string, emit EmitFunc)
 		cancel()
 		L.SetContext(ctx)
 		return e
-	})
+	}, func() error { clear(prevMap); return be.flush() })
 	if err != nil {
 		return err
 	}
@@ -259,6 +259,9 @@ func (a *luaAdapter) streamLineFile(L *lua.LState, mod *lua.LTable, path string,
 	}
 
 	p, err := a.callLine(L, mod, path, 0, 0, "", mtime/1e6, true)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil // moved since the stat (see codex.go)
+	}
 	if err != nil && zstDamaged(err) && p.sessID != "" && len(p.msgs) > 0 {
 		// A .zst cut short: index what decoded, save no state (see codex.go).
 		return be.add(p.session(a.man.id, p.sessID), p.msgs)

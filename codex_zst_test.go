@@ -229,6 +229,88 @@ func TestScanFindsARolloutMovedMidScan(t *testing.T) {
 	}
 }
 
+// moveCtx runs move at the at'th Err call: the scan asks once per entry it
+// lists, so stepping at through the calls moves a log at every point of it.
+type moveCtx struct {
+	context.Context
+	calls *int
+	at    int
+	move  func()
+}
+
+func (c moveCtx) Err() error {
+	if *c.calls++; *c.calls == c.at {
+		c.move()
+	}
+	return c.Context.Err()
+}
+
+// A session resumed (moved back, then appended to) while a scan reads its
+// other name is indexed once, whole. The second listing used to resume it at
+// the last scan's offset, in the batch that already held all of it, which
+// doubled its rows until the next --full.
+func TestScanIndexesASessionResumedMidScanOnce(t *testing.T) {
+	const name = "rollout-2026-05-01T10-00-00-sess-zst-1.jsonl"
+	plain := codexRollout("2026-05-01T10:00:00Z") // two messages
+	grown := append(append([]byte{}, plain...), []byte(codexMsg("user", "resumed", "2026-05-01T11:00:00Z")+"\n")...)
+	ctx := context.Background()
+	for _, kind := range []string{"go", "lua"} {
+		for _, away := range []string{"live/" + name + ".zst", "archived/" + name} {
+			moved := 0
+			for at := 1; at <= 30; at++ {
+				root := t.TempDir()
+				live, archived := filepath.Join(root, "live"), filepath.Join(root, "archived")
+				must := func(err error) {
+					if t.Helper(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				move := func(from, to string, data []byte) {
+					if strings.HasSuffix(to, ".zst") {
+						data = zstCompress(t, data)
+					}
+					must(os.WriteFile(filepath.Join(root, to), data, 0o644))
+					must(os.Remove(filepath.Join(root, from)))
+				}
+				must(os.Mkdir(live, 0o755))
+				must(os.Mkdir(archived, 0o755))
+				must(os.WriteFile(filepath.Join(live, name), plain, 0o644))
+
+				var ad StreamingAdapter = &CodexAdapter{Root: live, More: []string{archived}}
+				if kind == "lua" {
+					l := luaAdapterFor(t, "plugins/codex.lua", live)
+					l.man.roots, l.batchSessions = []string{live, archived}, 0
+					ad = l
+				}
+				ix, ckpt := newTestIndex(t), ""
+				scan := func(ctx context.Context) {
+					must(ad.ScanStream(ctx, ckpt, func(ss []Session, mm []Message, next string) error {
+						ckpt = next
+						return ix.IngestBatch(context.Background(), "codex", ss, mm)
+					}))
+				}
+				scan(ctx)
+				move("live/"+name, away, plain)
+				calls, before := 0, moved
+				scan(moveCtx{ctx, &calls, at, func() { moved++; move(away, "live/"+name, grown) }})
+				if moved == before {
+					break // past the scan's last call
+				}
+				scan(ctx)
+				var rows, distinct, count int
+				must(ix.DB().QueryRow(`SELECT count(*), count(DISTINCT idx) FROM messages_fts`).Scan(&rows, &distinct))
+				must(ix.DB().QueryRow(`SELECT msg_count FROM sessions`).Scan(&count))
+				if rows != 3 || distinct != 3 || count != 3 {
+					t.Errorf("%s, back from %s at call %d: rows = %d, distinct = %d, msg_count = %d; want 3", kind, away, at, rows, distinct, count)
+				}
+			}
+			if moved < 3 {
+				t.Errorf("%s, %s: moved at %d points only", kind, away, moved)
+			}
+		}
+	}
+}
+
 // With both forms on disk Codex reads and appends to the plain log only, so
 // the older .zst never replaces it in the index.
 func TestPlainLogWinsOverItsStaleZst(t *testing.T) {

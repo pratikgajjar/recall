@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -89,7 +90,7 @@ func (a *CodexAdapter) ScanStream(ctx context.Context, prev string, emit EmitFun
 		})
 	}, func(path string, d fs.DirEntry) error {
 		return a.scanFile(ctx, path, d, prevMap, nextMap, be)
-	})
+	}, func() error { clear(prevMap); return be.flush() })
 	if err != nil {
 		return err
 	}
@@ -104,7 +105,7 @@ func (a *CodexAdapter) scanFile(ctx context.Context, path string, d fs.DirEntry,
 	}
 	st, statErr := d.Info()
 	if statErr != nil {
-		return nil // moved since it was listed: scanTwice lists again
+		return nil // moved since it was listed
 	}
 	size, mtime := st.Size(), st.ModTime().UnixNano()
 	prevSt, ok := prevMap[path]
@@ -131,10 +132,14 @@ func (a *CodexAdapter) scanFile(ctx context.Context, path string, d fs.DirEntry,
 	}
 
 	p, e := a.parse(ctx, path, 0, 0, "", true)
+	if errors.Is(e, fs.ErrNotExist) {
+		return nil // moved since the stat: no state, so it is read when back
+	}
 	if e != nil && zstDamaged(e) && p.sessID != "" && len(p.msgs) > 0 {
-		// A .zst cut short (still being written, or damaged): index what
-		// decoded, so prune keeps the session, and save no state, so the
-		// next scan reads it again.
+		// A .zst cut short (damaged, or a partial copy): index the messages
+		// that decoded, and save no state, so the next scan reads it again.
+		// One cut before its first message indexes nothing, as any log
+		// recall cannot read.
 		return be.add(p.session(p.sessID), p.msgs)
 	}
 	if e != nil || p.sessID == "" || len(p.msgs) == 0 {
