@@ -4,7 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os/exec"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"syscall"
@@ -20,11 +21,16 @@ import (
 type searcher struct {
 	ix   *Index
 	sova *sovaStore
+	// seen is a marker file beside the index: the store at the default URL
+	// answered here once. find reads the index read-only, so not a meta row.
+	seen string
 	// notes are said once, after the hits: what was not searched.
 	notes []string
 }
 
-func newSearcher(ix *Index) *searcher { return &searcher{ix: ix, sova: newSovaStore()} }
+func newSearcher(ix *Index) *searcher {
+	return &searcher{ix: ix, sova: newSovaStore(), seen: filepath.Join(filepath.Dir(defaultIndexPath()), "store-seen")}
+}
 
 func (s *searcher) note(format string, args ...any) {
 	n := fmt.Sprintf(format, args...)
@@ -78,9 +84,10 @@ func (s *searcher) Search(query string, opts SearchOpts) ([]Hit, error) {
 		return local, nil // no store at the default URL: the usual case
 	}
 	if err != nil {
-		s.note("// pi sessions Sova keeps were not searched: Sova did not answer at %s (%v)", s.sova.URL, err)
+		s.note("// pi sessions Sova keeps were not searched: Sova did not answer at %s (%v); RECALL_SOVA_URL=off stops asking", s.sova.URL, err)
 		return local, nil
 	}
+	s.markSeen()
 	if b := res.Building; b != nil {
 		s.note("// Sova's session index is being built (%d of %d sessions read): older pi sessions may be missing", b.Read, b.Sessions)
 	}
@@ -203,23 +210,39 @@ func leaveToSova(ctx context.Context, ix *Index) error {
 const metaStoreKeeps = "store_keeps_pi"
 
 // storeExpected reports whether this machine has a session store: one named
-// in the env, the sova CLI on PATH, or stored sessions seen while indexing.
-// Sova's own CLI uses the default URL with no env set, so the env alone
-// misses its users; a session born in the store leaves no file at all.
+// in the env, one that answered at the default URL before, or stored sessions
+// seen while indexing. The env alone misses Sova's users, whose CLI uses the
+// default URL; the sova CLI on PATH is no sign either, since a laptop has it
+// to reach a store on another machine.
 func (s *searcher) storeExpected() bool {
 	if s.sova.Configured || s.ix.GetMeta(metaStoreKeeps) != "" {
 		return true
 	}
-	_, err := lookPath("sova")
+	_, err := os.Stat(s.seen)
 	return err == nil
 }
 
-// lookPath is exec.LookPath; tests replace it.
-var lookPath = exec.LookPath
+// markSeen records that the store at the default URL answered. Best effort:
+// without the marker, find only says less when that store is down.
+func (s *searcher) markSeen() {
+	if s.sova.Configured {
+		return
+	}
+	if _, err := os.Stat(s.seen); err != nil {
+		_ = os.WriteFile(s.seen, nil, 0o644)
+	}
+}
 
-// nothingListens reports whether err is a refused connect: no store at that
-// address. A store that answers with an error (an old Sova without /search,
-// a 5xx), or is slow to connect, is worth a note: its sessions are missing.
+// nothingListens reports whether err is a connect that found no store at that
+// address: refused, or not allowed or routed at all (an agent's sandbox with
+// no network). A store that answers with an error (an old Sova without
+// /search, a 5xx), or is slow to connect, is worth a note: its sessions are
+// missing.
 func nothingListens(err error) bool {
-	return errors.Is(err, syscall.ECONNREFUSED)
+	for _, e := range []error{syscall.ECONNREFUSED, syscall.ENETUNREACH, syscall.EHOSTUNREACH, syscall.EPERM, syscall.EACCES} {
+		if errors.Is(err, e) {
+			return true
+		}
+	}
+	return false
 }

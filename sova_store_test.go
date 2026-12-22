@@ -4,14 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/pratikgajjar/recall/index"
@@ -101,6 +103,8 @@ func (f *fakeSova) keep(t *testing.T, id string, lines ...string) {
 // localIndex is recall's own index holding a Codex session.
 func localIndex(t *testing.T, text string) *Index {
 	t.Helper()
+	// newSearcher keeps its marker beside the index: never the real one.
+	t.Setenv("RECALL_INDEX", filepath.Join(t.TempDir(), "index.sqlite"))
 	ix := newTestIndex(t)
 	s := []Session{{Source: "codex", SourceID: "cx1", Title: "codex work", StartedAt: 1797700000000, MsgCount: 1}}
 	m := []Message{{SourceID: "cx1", Idx: 0, Role: "user", TS: 1797700000000, Text: text}}
@@ -173,7 +177,6 @@ func TestFindWithSovaDownSaysSo(t *testing.T) {
 func TestFindWithNoStoreIsSilent(t *testing.T) {
 	t.Setenv("RECALL_SOVA_URL", "")
 	t.Setenv("SOVA_URL", "")
-	noSovaOnPath(t)
 	s := newSearcher(localIndex(t, "walrus in codex"))
 	s.sova.URL = "http://127.0.0.1:1" // the default URL, with nothing listening
 	if s.sova.Configured {
@@ -188,28 +191,56 @@ func TestFindWithNoStoreIsSilent(t *testing.T) {
 	}
 }
 
-func noSovaOnPath(t *testing.T) {
-	t.Helper()
-	old := lookPath
-	lookPath = func(string) (string, error) { return "", exec.ErrNotFound }
-	t.Cleanup(func() { lookPath = old })
-}
-
-// The sova CLI on PATH means a store is expected here, even before any
-// session of this machine was stored (one born in the store leaves no file).
-func TestFindWithSovaOnPathAndStoreDownSaysSo(t *testing.T) {
+// A store that answered at the default URL once is expected from then on: when
+// it is down, find says so, with no env set and no .jsonl.stored file seen (a
+// session born in the store leaves none, and a pi.lua override records none).
+func TestFindAfterTheStoreAnsweredSaysWhenItIsDown(t *testing.T) {
 	t.Setenv("RECALL_SOVA_URL", "")
 	t.Setenv("SOVA_URL", "")
-	old := lookPath
-	lookPath = func(string) (string, error) { return "/usr/local/bin/sova", nil }
-	t.Cleanup(func() { lookPath = old })
-	s := newSearcher(localIndex(t, "walrus in codex"))
+	sova := newFakeSova(t)
+	ix := localIndex(t, "walrus in codex")
+	s := newSearcher(ix)
+	s.sova.URL = sova.srv.URL // stands in for the default URL
+	if _, err := s.Search("walrus", SearchOpts{Limit: 10}); err != nil || len(s.notes) != 0 {
+		t.Fatalf("store up: notes = %v, err = %v", s.notes, err)
+	}
+	s = newSearcher(ix)
 	s.sova.URL = "http://127.0.0.1:1"
 	if _, err := s.Search("walrus", SearchOpts{Limit: 10}); err != nil {
 		t.Fatal(err)
 	}
-	if len(s.notes) != 1 {
+	if len(s.notes) != 1 || !strings.Contains(s.notes[0], "Sova did not answer") {
 		t.Fatalf("notes = %v", s.notes)
+	}
+}
+
+// A store named in the env leaves no marker: once the env is unset, the
+// default URL has no store to miss.
+func TestConfiguredStoreLeavesNoMarker(t *testing.T) {
+	sova := newFakeSova(t)
+	t.Setenv("RECALL_SOVA_URL", sova.srv.URL)
+	s := newSearcher(localIndex(t, "walrus in codex"))
+	if _, err := s.Search("walrus", SearchOpts{Limit: 10}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(s.seen); !os.IsNotExist(err) {
+		t.Fatalf("marker: %v", err)
+	}
+}
+
+func TestNothingListens(t *testing.T) {
+	wrap := func(e error) error {
+		return &url.Error{Op: "Get", URL: "x", Err: &net.OpError{Op: "dial", Err: os.NewSyscallError("connect", e)}}
+	}
+	for _, e := range []error{syscall.ECONNREFUSED, syscall.ENETUNREACH, syscall.EHOSTUNREACH, syscall.EPERM, syscall.EACCES} {
+		if !nothingListens(wrap(e)) {
+			t.Errorf("%v: want no store", e)
+		}
+	}
+	for _, e := range []error{syscall.ETIMEDOUT, syscall.ECONNRESET, context.DeadlineExceeded} {
+		if nothingListens(wrap(e)) {
+			t.Errorf("%v: want a note", e)
+		}
 	}
 }
 
@@ -227,7 +258,6 @@ func TestFindWithStoredSessionsAndStoreDownSaysSo(t *testing.T) {
 	if _, _, _, err := ad.Scan(context.Background(), ""); err != nil || !ad.sawStored {
 		t.Fatalf("scan: sawStored=%v err=%v", ad.sawStored, err)
 	}
-	noSovaOnPath(t)
 	ix := localIndex(t, "walrus in codex")
 	if err := ix.SetMeta(metaStoreKeeps, "1"); err != nil {
 		t.Fatal(err)
