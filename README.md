@@ -32,7 +32,8 @@ time and build it again.
 prefix, a private key, an `Authorization` value, a URL password, a random
 value under a name such as `password`, and base64 that decodes to one of
 these. A password that is a plain word is not recognized. The source files
-keep what they hold.
+keep what they hold, and the index can hold some of it too: a session title,
+or text that an older recall indexed. Share neither.
 
 ## Install
 
@@ -73,7 +74,7 @@ index untouched, and turns off the local session store request (see Limits):
 
 ```bash
 rm -rf /tmp/recall-demo /tmp/recall-corpus.py
-curl -fsSL -o /tmp/recall-corpus.py https://raw.githubusercontent.com/pratikgajjar/recall/v0.14.1/scripts/demo/corpus.py &&
+curl -fsSL -o /tmp/recall-corpus.py https://raw.githubusercontent.com/pratikgajjar/recall/v0.15.1/scripts/demo/corpus.py &&
 python3 /tmp/recall-corpus.py /tmp/recall-demo &&
 ( export HOME=/tmp/recall-demo RECALL_SOVA_URL=off; unset RECALL_INDEX SOVA_URL
   recall plugin install claude
@@ -81,7 +82,7 @@ python3 /tmp/recall-corpus.py /tmp/recall-demo &&
   recall find "flaky checkout test" --limit 3 )
 ```
 
-Output (recall 0.14.1):
+Output (recall 0.15.1):
 
 ```
 installed claude → /tmp/recall-demo/.recall/plugins/claude.lua
@@ -452,9 +453,9 @@ makes any text source searchable.
   sessions it keeps. When nothing listens there and no store ever answered,
   recall goes on without a message. When one that you set or used before does
   not answer, `find` ends with a note that its sessions were not searched.
-  `RECALL_SOVA_URL` (or `SOVA_URL`) sets another address, such as
-  `http://127.0.0.1:7717`, and `RECALL_SOVA_URL=off` turns the request off. By default recall sends nothing
-  off the machine.
+  `RECALL_SOVA_URL` (or `SOVA_URL`) sets another address, with its `http://`,
+  and `RECALL_SOVA_URL=off` turns the request off. By default recall sends
+  nothing off the machine.
 - **Platforms.** Release binaries are for macOS and Linux. Windows is not
   built or tested.
 - **Cursor Agent** transcripts have no timestamps, so recall uses the file
