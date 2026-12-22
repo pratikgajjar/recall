@@ -360,7 +360,7 @@ var (
 	// or ?, which a port does not: http://host:3000?email=a@b has none.
 	userinfo = regexp.MustCompile(`^://([^\s/:@"'<>|]*):([^\s/@"'<>|]+)@[^\s@]`)
 	scheme   = regexp.MustCompile(`^(?i:asic|earer)(?:\s|\\?["'\x60]|\+|%20|:)+([\w.~+/%=-]+(?:\r?\n[ \t]*[A-Za-z0-9+/=]+)*)`)
-	curlUser = regexp.MustCompile(`^(?:-u|-user)[ =]*["']?[^\s:"'+%(${]+:([^\s"']+)`)
+	curlUser = regexp.MustCompile(`^(?:-u|-user)[ =]*["']?[^\s:"'+][^\s:"']*:([^\s"']+)`)
 	flag     = regexp.MustCompile(`^--([A-Za-z][\w-]*)[ \t]+["']?([^\s"']+)`)
 	words    = regexp.MustCompile(`\w{6,}`)
 	port     = regexp.MustCompile(`^\d{1,5}(?:[?#]|$)`)
@@ -649,7 +649,7 @@ func strong(s string, depth int) []span {
 	}
 	for _, name := range []string{" -u", "-user"} {
 		each(s, name, func(i int) int {
-			if name == "-user" && (s[i-min(i, 1)] != '-' || i > 1 && !strings.ContainsAny(s[i-2:i-1], " \t\n'\"")) {
+			if name == "-user" && (s[i-min(i, 1)] != '-' || i > 1 && !strings.ContainsAny(s[i-2:i-1], " \t\n'\"`(")) {
 				return 0 // -webkit-user-select: none
 			}
 			i += strings.IndexByte(name, '-')
