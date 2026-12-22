@@ -4,6 +4,11 @@ Search your AI chat history from the terminal. recall reads the history of
 pi and Codex (Claude Code, Cursor and Cursor Agent through plugins), and finds
 a past conversation in milliseconds.
 
+Why: each coding agent keeps its own history in its own format, and searches
+only that, if at all. "How did we fix that flaky test?" can be in any of them.
+On a laptop with 6,060 sessions, `recall find` searches all of them in 38 ms
+(median).
+
 ![A pi agent uses recall to find how a flaky test was fixed in an earlier session, then answers](packages/pi-recall/assets/demo.png)
 
 _Above: a real pi session. The agent searches the project's history with
@@ -27,7 +32,8 @@ time and build it again.
 prefix, a private key, an `Authorization` value, a URL password, a random
 value under a name such as `password`, and base64 that decodes to one of
 these. A password that is a plain word is not recognized. The source files
-keep what they hold.
+keep what they hold, and the index can hold some of it too: a session title,
+or text that an older recall indexed. Share neither.
 
 ## Install
 
@@ -46,16 +52,70 @@ one static Go binary. It does not need CGO.
 ## Quick start
 
 ```bash
-recall index                 # build the index (about 1 minute for 6,000 sessions)
-recall doctor                # show the sources that recall found
-recall find "flaky checkout test" # search
+recall index
+recall doctor
+recall find "flaky checkout test"
 ```
+
+`index` builds the index (about 1 minute for 6,000 sessions), `doctor` shows
+the sources that recall found, and `find` searches them.
 
 ![recall find shows ranked hits from pi, Claude Code and Codex; --context shows the messages around a hit](docs/cli.png)
 
 One search covers all sources. Each hit shows the source, the project, the
 session id and the matched text. `--context N` also shows the N messages
 around each hit.
+
+### Try it on a demo history
+
+This runs on a synthetic history (three pi sessions, two Codex sessions, one
+Claude Code session) in a scratch home. The subshell keeps your own HOME and
+index untouched, and turns off the local session store request (see Limits):
+
+```bash
+rm -rf /tmp/recall-demo /tmp/recall-corpus.py
+curl -fsSL -o /tmp/recall-corpus.py https://raw.githubusercontent.com/pratikgajjar/recall/main/scripts/demo/corpus.py &&
+python3 /tmp/recall-corpus.py /tmp/recall-demo &&
+( export HOME=/tmp/recall-demo RECALL_SOVA_URL=off; unset RECALL_INDEX SOVA_URL
+  recall plugin install claude
+  recall index
+  recall find "flaky checkout test" --limit 3 )
+```
+
+Output:
+
+```
+installed claude → /tmp/recall-demo/.recall/plugins/claude.lua
+  codex        2 sessions        4 messages  6ms
+  pi           3 sessions       14 messages  2ms
+  claude       1 sessions        2 messages  1ms
+indexed 6 sessions in 21ms → /tmp/recall-demo/.recall/index.sqlite
+2026-12-12 17:00  pi      ~/code/shop-api           The checkout test fails about one run in twenty on CI. Find…
+    id=pi:d55c7672-c4c7-5f18-9158-6150809d66b4  msg=-1  role=title
+    [The «checkout» «test» fails about one run in twenty on CI. Find…]
+
+2026-12-08 14:00  claude  ~/code/web                The checkout button double-submits on slow networks.
+    id=claude:94b0155c-81ff-5626-99c2-75039ee9da01  msg=-1  role=title
+    [The «checkout» button double-submits on slow networks.]
+
+2026-11-27 11:02  codex   ~/code/shop-api           Stripe retries our webhook and we create duplicate orders.
+    id=codex:bef4bbbe-b710-5cc2-9f62-32aaaac885e7  msg=1  role=assistant
+    …The «checkout» flow is now idempotent for webhook retries.
+
+next: recall find "flaky checkout test" --limit 3 --before 1795777320000
+```
+
+Your dates, times and `--before` value differ: the demo history is dated
+relative to today and shown in your time zone. The ms timings depend on your
+machine. The hits, ids and their order are the same.
+
+One query found hits in pi, Claude Code and Codex. To read the first one, in
+the same scratch home:
+
+```bash
+( export HOME=/tmp/recall-demo RECALL_SOVA_URL=off; unset RECALL_INDEX SOVA_URL
+  recall show pi:d55c7672-c4c7-5f18-9158-6150809d66b4 )
+```
 
 ## Use recall with an agent
 
@@ -100,7 +160,7 @@ You can put a flag anywhere on the command line.
 | `--repo PATH` | Search one project and its subfolders. `.` is the Git repository of the current directory. |
 | `--in SESSION-ID` | Search one session. `.` is the current pi session. |
 | `--after WHEN`, `--since WHEN` | Messages said after WHEN (sessions active since then, with no query): `7d`, `YYYY-MM-DD` or epoch milliseconds. |
-| `--before WHEN` | Sessions that started before WHEN. |
+| `--before WHEN` | Messages said before WHEN (sessions started before then, with no query). |
 | `--tag source:<id>` | One source, for example `source:pi` or `source:docs`. Tags written before v0.13.0 also still filter. |
 | `--context N` | Show N messages before and after each hit. |
 | `--limit N` | Show at most N hits. The default is 30. |
@@ -109,11 +169,12 @@ You can put a flag anywhere on the command line.
 In a pi shell, `find` leaves out the calling session (`PI_SESSION_ID`): its
 own transcript holds the words just typed. Search it with `--in .`.
 
-A first word that is not a command is an error, not a search: `recall read`
-fails and names `recall find read`. A query with spaces still searches.
+A first word that is not a command is an error, not a search: `recall flaky`
+fails and names `recall find flaky`. A query with spaces still searches.
 
-Text output ends with `next:` and `prev:` lines. Each line is a complete
-command for the next page of results.
+Text output ends with `next:` and `prev:` lines. In a list of hits each is a
+complete command for the next page. In `show` and `--context` it is the
+`--range` to add.
 
 If `--repo` or a time flag removes all hits, recall says so. It also gives
 the newest hit outside the filter and the command without the filter:
@@ -143,14 +204,14 @@ Some sessions have thousands of messages. Do not read all of them.
 
 Each message has a `## N role` header, so each part of a session shows its
 position. Output has limits. A session with more than 200 messages shows the
-outline first. A read stops at 20,000 characters and tells you the next
-range. A tool result stops at 600 characters. Use `--tool-chars 0` to see all
+outline first. A read stops at about 20,000 bytes and tells you the next
+range. A tool result stops at 600 bytes. Use `--tool-chars 0` to see all
 of it.
 
 ### Tokens and cost
 
 `recall stats` shows sessions, messages, tokens and cost by source, project
-and model.
+and model. This sample leaves out the total and the `… N more` lines.
 
 ```
 $ recall stats --projects 2 --models 3
@@ -188,8 +249,7 @@ All filters apply. Row limits do not apply.
 | Tool | Files | Notes |
 |---|---|---|
 | pi | `~/.pi/agent/sessions/<cwd>/*.jsonl`, `~/.pi/agent/subagents/` | Append-only JSONL. recall reads only the new lines. |
-| pi, kept by [Sova](https://github.com/pratikgajjar/sova) | Sova's store | Sova indexes these sessions as they are written. `find` asks its `GET /search` and merges the hits; `show` and `open` read `POST /kv/session`. `SOVA_URL`, default `127.0.0.1:7717`; `RECALL_SOVA_URL=off` turns it off. When Sova does not answer, `find` says so and searches the rest. |
-| Codex CLI | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` | Append-only JSONL. |
+| Codex CLI | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`, `~/.codex/archived_sessions/` | Append-only JSONL, and the `.jsonl.zst` files Codex compresses it to. |
 | Claude Code (plugin) | `~/.claude/projects/<cwd>/*.jsonl` | `recall plugin install claude`. |
 | Cursor (plugin) | `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb` | `recall plugin install cursor`. SQLite, opened read-only. |
 | Cursor Agent CLI (plugin) | `~/.cursor/projects/<slug>/agent-transcripts/<id>/<id>.jsonl` | `recall plugin install cursor-agent`. No timestamps in the file, so recall uses the file time. |
@@ -315,7 +375,7 @@ A plugin does not parse JSON or time itself. Go does this work:
 | `recall.json(bytes)` | The full JSON value as a Lua table |
 | `recall.lines(s)` | An array of lines |
 | `recall.time(s [, fmt])` | Unix milliseconds. `fmt` is `rfc3339`, `unix_ms`, `unix_s` or a Go layout. |
-| `recall.truncate(s, n)` | `s`, cut to `n` bytes |
+| `recall.truncate(s, n)` | `s`, cut to at most `n` bytes, never inside a character |
 
 ### Safety
 
@@ -328,12 +388,12 @@ indexes the other sources.
 
 ### Manage plugins
 
-```bash
-recall plugin list                 # show bundled and installed plugins
-recall plugin install obsidian     # copy a bundled plugin to ~/.recall/plugins
-recall plugin remove obsidian      # delete it and forget what it indexed
-recall plugin test my.lua sample   # show the records that a plugin makes from a file
-```
+| Command | What it does |
+|---|---|
+| `recall plugin list` | Shows bundled and installed plugins. |
+| `recall plugin install obsidian` | Copies a bundled plugin to `~/.recall/plugins`. |
+| `recall plugin remove obsidian` | Deletes it and forgets what it indexed. |
+| `recall plugin test my.lua sample` | Shows the records that a plugin makes from a file. |
 
 Bundled plugins: `obsidian`, `memory`, `claude`, `cursor`, `cursor-agent`, and
 Lua versions of `pi` and `codex`. A plugin with the same `id` as a built-in
@@ -349,7 +409,7 @@ See [`plugins/`](plugins/) for examples and
 - **Read-only.** The source files stay the source of truth.
 - **No copies.** The index contains only text for search and session data.
   `show` reads the session again from its source.
-- **One binary.** One Go executable, about 13 MB, without CGO.
+- **One binary.** One Go executable, 12 to 16 MB, without CGO.
 - **One interface.** Each source implements the `Adapter` interface in
   `types.go`.
 
@@ -360,6 +420,47 @@ The images in this README come from [`scripts/demo`](scripts/demo) and a
 synthetic history: `capture-pi.sh` records the pi session, `render.py` makes
 the screenshots, and `diagrams.py` makes the animated diagrams.
 
-## Licence
+## Compared with other tools
+
+These tools also search coding-agent history. The rows come from each
+project's README (December 2026), not from our own tests.
+
+| | recall | [cass](https://github.com/Dicklesworthstone/coding_agent_session_search) | [ah](https://github.com/nihen/ah) | An agent's own resume search |
+|---|---|---|---|---|
+| Sources | pi and Codex; Claude Code, Cursor, Cursor Agent and Obsidian through bundled plugins | 35 agents | 12 agents | That agent only |
+| Search | BM25 over a SQLite FTS5 index that reads only new lines | Lexical; semantic too once you download a model | Regex over the session files on each query, no index | Varies |
+| Your own data | Any source, through a sandboxed Lua plugin | Built-in connectors | A custom agent that reuses a built-in parser | No |
+| Interface | CLI, agent skill, pi extension that indexes after each turn | TUI, CLI, JSON mode for agents | CLI with JSON output, fzf picker, resume, MCP server | The agent's UI |
+| License | MIT | MIT with an OpenAI/Anthropic rider | MIT | n/a |
+
+To cover the most agents, or to search by meaning, use cass. recall is
+smaller: one static Go binary with keyword search, and a short Lua plugin
+makes any text source searchable.
+
+## Limits
+
+- **Keyword search only.** BM25 ranks messages that share words with the
+  query. A search for "auth bug" does not find "login failure".
+- **Fewer sources.** pi and Codex are built in. Claude Code, Cursor and Cursor
+  Agent need `recall plugin install`. Other agents need a Lua plugin.
+- **Size.** The 6,060-session index above is 1.5 GB. There, a first index or
+  `--full` run takes about 70 s.
+- **Usage numbers.** Tokens and cost show only what each tool wrote.
+  Sessions with no recorded usage, which includes all Claude Code and Cursor
+  Agent ones, show estimates (`~`). Codex records no cost.
+- **A local request.** For pi sessions, `recall find`, `show` and `open` also
+  ask `http://127.0.0.1:7717`, where an external session store can serve the
+  sessions it keeps. When nothing listens there and no store ever answered,
+  recall goes on without a message. When one that you set or used before does
+  not answer, `find` ends with a note that its sessions were not searched.
+  `RECALL_SOVA_URL` (or `SOVA_URL`) sets another address, with its `http://`,
+  and `RECALL_SOVA_URL=off` turns the request off. By default recall sends
+  nothing off the machine.
+- **Platforms.** Release binaries are for macOS and Linux. Windows is not
+  built or tested.
+- **Cursor Agent** transcripts have no timestamps, so recall uses the file
+  time.
+
+## License
 
 MIT.

@@ -230,7 +230,8 @@ func defaultIndexPath() string {
 func defaultAdapters() []Adapter {
 	home, _ := os.UserHomeDir()
 	ads := []Adapter{
-		&CodexAdapter{Root: filepath.Join(home, ".codex", "sessions")},
+		&CodexAdapter{Root: filepath.Join(home, ".codex", "sessions"),
+			More: []string{filepath.Join(home, ".codex", "archived_sessions")}},
 		&PiAdapter{Root: filepath.Join(home, ".pi", "agent", "sessions"),
 			More:  []string{filepath.Join(home, ".pi", "agent", "subagents")},
 			Store: newSovaStore(),
@@ -742,7 +743,7 @@ func adapterPath(a Adapter) string {
 	case *ClaudeAdapter:
 		return v.Root
 	case *CodexAdapter:
-		return v.Root
+		return strings.Join(v.roots(), ", ")
 	case *PiAdapter:
 		return v.Root
 	case *luaAdapter:
