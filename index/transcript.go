@@ -73,7 +73,7 @@ func clipToolBody(body string, limit int) string {
 	}
 	dropped := len(body) - len(cut)
 	lines := strings.Count(body[len(cut):], "\n")
-	return fmt.Sprintf("%s\n… [%d chars, %d lines elided — --tool-chars 0 for all]",
+	return fmt.Sprintf("%s\n… [%d bytes, %d lines elided — --tool-chars 0 for all]",
 		cut, dropped, lines)
 }
 
@@ -687,9 +687,12 @@ func ClipUTF8(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	for i := n; i >= 0 && i > n-utf8.UTFMax; i-- {
+	for i := n - 1; i >= 0 && i > n-utf8.UTFMax; i-- {
 		if utf8.RuneStart(s[i]) {
-			return s[:i]
+			if _, size := utf8.DecodeRuneInString(s[i:]); i+size > n {
+				return s[:i] // the character runs past n
+			}
+			break
 		}
 	}
 	return s[:n]

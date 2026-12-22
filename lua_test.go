@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pratikgajjar/recall/index"
 	lua "github.com/yuin/gopher-lua"
@@ -770,4 +771,41 @@ func TestClaudeToolCallsAreAttributed(t *testing.T) {
 		t.Errorf("tool_result not attributed to its tool_use: %+v", msgs)
 	}
 	assertParity(t, "claude", &ClaudeAdapter{Root: root}, luaAdapterFor(t, "plugins/claude.lua", root))
+}
+
+// A tool argument over the 70-byte cap ends at a whole character and a real
+// "…" in every bundled plugin, as in the Go adapters. The plugins cut by byte
+// and wrote "\\u{2026}", which gopher-lua leaves as the text u{2026}.
+func TestLuaLongToolArgumentsKeepCharacters(t *testing.T) {
+	long := "echo x" + strings.Repeat("磁盘清理方案", 10) // byte 70 is inside a character
+	body := strings.Repeat("磁盘清理方案", 300)           // over pi's 4000-byte message cap
+	ts := "2026-05-03T08:00:00Z"
+	claude := `{"type":"user","cwd":"/w","timestamp":"` + ts + `","message":{"role":"user","content":"hi"}}` + "\n" +
+		`{"type":"assistant","timestamp":"` + ts + `","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"` + long + `"}}]}}`
+	cursor := `{"role":"user","message":{"content":[{"type":"text","text":"hi"}]}}` + "\n" +
+		`{"role":"assistant","message":{"content":[{"type":"tool_use","name":"Shell","input":{"command":"` + long + `"}}]}}`
+	pi := piSession("s1", "/w", ts) + "\n" + piMsg("user", "hi", ts) + "\n" +
+		`{"type":"message","timestamp":"` + ts + `","message":{"role":"assistant","content":[{"type":"toolCall","name":"bash","arguments":{"command":"` + long + `"}},{"type":"toolCall","name":"tell","arguments":{"message":"` + body + `"}}]}}`
+	codex := codexMeta("s1", "/w", ts) + "\n" + codexMsg("user", "hi", ts) + "\n" + codexCall("shell", `{"command":"`+long+`"}`, ts)
+	for _, c := range []struct{ plugin, rel, data string }{
+		{"claude", "-w/s1.jsonl", claude},
+		{"cursor-agent", "-w/agent-transcripts/s1/s1.jsonl", cursor},
+		{"pi", "-w/20260503T080000_s1.jsonl", pi},
+		{"codex", "rollout-2026-05-03T08-00-00-s1.jsonl", codex},
+	} {
+		root := t.TempDir()
+		writeLines(t, filepath.Join(root, filepath.FromSlash(c.rel)), strings.Split(c.data, "\n")...)
+		_, msgs, _, err := luaAdapterFor(t, "plugins/"+c.plugin+".lua", root).Scan(context.Background(), "")
+		if err != nil || len(msgs) < 2 {
+			t.Errorf("%s: %d messages, %v", c.plugin, len(msgs), err)
+			continue
+		}
+		var all string
+		for _, m := range msgs {
+			all += m.Text + "\n"
+		}
+		if !utf8.ValidString(all) || strings.Contains(all, "u{2026}") || !strings.Contains(all, "…") {
+			t.Errorf("%s: %q", c.plugin, all)
+		}
+	}
 }

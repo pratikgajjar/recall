@@ -59,6 +59,7 @@ func TestClipUTF8(t *testing.T) {
 		{"a😀", 4, "a"},
 		{"hello", 3, "hel"},
 		{"hello", 0, ""},
+		{"abc\x80\x80\x80", 4, "abc\x80"},
 		// Not UTF-8: cut at n instead of walking back to nothing.
 		{strings.Repeat("\x80", 1000), 400, strings.Repeat("\x80", 400)},
 	} {

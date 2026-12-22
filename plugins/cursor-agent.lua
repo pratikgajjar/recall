@@ -33,7 +33,7 @@ local function arg_summary(input)
     local v = input[k]
     if type(v) == "string" and v ~= "" then
       v = v:gsub("%s+", " "):gsub("^%s*(.-)%s*$", "%1")
-      if #v > 70 then v = v:sub(1, 70) .. "\u{2026}" end
+      if #v > 70 then v = recall.truncate(v, 70) .. "…" end
       return v
     end
   end
