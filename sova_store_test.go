@@ -430,7 +430,7 @@ func TestShowMarksTheDefaultStoreSeen(t *testing.T) {
 func TestStoreErrorsAreMasked(t *testing.T) {
 	token := "ghp_" + strings.Repeat("aB3dE6", 6)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/json/") {
+		if strings.HasPrefix(r.URL.Path, "/json") {
 			fmt.Fprintf(w, `{"x": ["%s"x]}`, token)
 			return
 		}
@@ -440,17 +440,23 @@ func TestStoreErrorsAreMasked(t *testing.T) {
 	pass := "hunter2" + "Xq9"
 	at := "@127.0.0.1:1"
 	for _, c := range []struct{ url, says string }{
-		{srv.URL, "500"},
+		{srv.URL, "500 bad header <masked>"},
+		{srv.URL + "/t/" + pass, "status 500"},
 		{srv.URL + "/json", "not the JSON"},
+		{"http://127.0.0.1:1", "http://127.0.0.1:1 (connect: connection refused)"},
 		{"http://bob:" + pass + at, "connection refused"},
 		{"http://bob:" + pass + "'zzK" + at, "connection refused"},
 		{"http://bob:86753" + at, "connection refused"},
 		{"http://" + pass + at, "connection refused"},
 		{"http://127.0.0.1:1/t/" + pass, "connection refused"},
-		{"http://bob:" + pass + "/zzK" + at, "not a URL"},
-		{"http://bob:" + pass + "#zzK" + at, "not a URL"},
-		{"http://" + pass + "/zzK" + at, "not a URL"},
-		{"bob:" + pass + at, "not a URL"},
+		{"http://127.0.0.1:1?key=" + pass, "percent-encoded"},
+		{"http://bob:" + pass + "/zzK" + at, "percent-encoded"},
+		{"http://bob:" + pass + "#zzK" + at, "percent-encoded"},
+		{"http://" + pass + "/zzK" + at, "percent-encoded"},
+		{"http://bob:Zq@" + pass + "/zzK" + at, "percent-encoded"},
+		{"http://bob:Zq@" + pass + "?zzK" + at, "percent-encoded"},
+		{"http://bob@corp.invalid:86753/zzK" + at, "percent-encoded"},
+		{"bob:" + pass + at, "percent-encoded"},
 	} {
 		t.Setenv("RECALL_SOVA_URL", c.url)
 		ix := localIndex(t, "walrus in codex")
@@ -463,7 +469,8 @@ func TestStoreErrorsAreMasked(t *testing.T) {
 			t.Fatal("found it")
 		}
 		for _, got := range []string{s.notes[0], err.Error()} {
-			if strings.Contains(got, token[8:20]) || strings.Contains(got, token[len(token)-8:]) || strings.Contains(got, pass) || strings.Contains(got, "86753") ||
+			low := strings.ToLower(got) // a host is printed in lower case
+			if strings.Contains(low, strings.ToLower(pass)) || strings.Contains(got, token[8:20]) || strings.Contains(got, token[len(token)-8:]) || strings.Contains(got, "86753") ||
 				!strings.Contains(got, c.says) || len(got) > 900 || !utf8.ValidString(got) {
 				t.Errorf("%s: %q", c.url, got)
 			}
