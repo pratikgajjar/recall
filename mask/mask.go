@@ -416,6 +416,8 @@ func userFlag(s string, i int) (value int, curl bool) {
 	return end + len(blank.FindString(s[end:min(len(s), end+100)])), curl
 }
 
+var numericUser = regexp.MustCompile(`[ =]\d+:$`) // docker run -u 1000:1000
+
 var flagName = regexp.MustCompile(`^-[\w-]{1,40}$`)
 
 // blank is what parts a flag from its value: a line may go on after a \.
@@ -502,6 +504,7 @@ var (
 	// or ?, which a port does not: http://host:3000?email=a@b has none.
 	userinfo = regexp.MustCompile(`^://([^\s/:@"'<>|]*):([^\s/@"'<>|]+)@[^\s@]`)
 	scheme   = regexp.MustCompile(`^(?i:asic|earer)(?:\s|\\?["'\x60]|\+|%20|:)+([\w.~+/%=-]+(?:\r?\n[ \t]*[A-Za-z0-9+/=]+)*)`)
+	userPair = regexp.MustCompile(`^(?:-u|-user)[ =]*["']?[^\s:"'+][^\s:"']*:([^\s"']+)`)
 	flag     = regexp.MustCompile(`^--([A-Za-z][\w-]*)[ \t]+["']?([^\s"']+)`)
 	words    = regexp.MustCompile(`\w{6,}`)
 	port     = regexp.MustCompile(`^\d{1,5}(?:[?#]|$)`)
@@ -790,6 +793,23 @@ func strong(s string, depth int) []span {
 			return 0
 		})
 	}
+	for _, name := range []string{" -u", "-user"} { // any flag that starts so: --userpwd=bob:…
+		each(s, name, func(i int) int {
+			if name == "-user" {
+				if s[i-min(i, 1)] != '-' || i > 1 && !strings.ContainsAny(s[i-2:i-1], " \t\n'\"`(") {
+					return 0 // -webkit-user-select: none
+				}
+				if i > 1 && strings.ContainsAny(s[i-2:i-1], "`(") && strings.HasPrefix(s[i+5:], "-") {
+					return 0 // style(--user-bg:#a1b2c3d4)
+				}
+			}
+			i += strings.IndexByte(name, '-')
+			if f, ok := at(userPair, s[i:]); ok && random(s[i+f.from:i+f.to]) && !reference(s[i+f.from:i+f.to]) && !numericUser.MatchString(s[i:i+f.from]) {
+				return add(i+f.from, i+f.to)
+			}
+			return 0
+		})
+	}
 	for _, lit := range []string{"u", "U"} {
 		each(s, lit, func(i int) int {
 			if at, curl := userFlag(s, i); at > 0 {
@@ -1010,8 +1030,12 @@ func named(s string) []span {
 	}
 	each(s, "--", func(i int) int {
 		m := flag.FindStringSubmatchIndex(s[i:min(len(s), i+window)])
-		if m == nil {
-			return 0
+		if m == nil { // no other -- in a long name has its value in reach
+			end := i
+			for end < len(s) && (isWord(rune(s[end])) || s[end] == '_' || s[end] == '-') {
+				end++
+			}
+			return end - window
 		}
 		if v := s[i+m[4] : i+m[5]]; namedValue(s[i+m[2]:i+m[3]], v) == len(v) {
 			out = append(out, span{i + m[4], i + m[5]})
