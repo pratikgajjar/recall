@@ -14,14 +14,59 @@ import (
 	"github.com/pratikgajjar/recall/mask"
 )
 
+// codexLogName recognises a rollout log and whether it is zstd-compressed.
+// Codex writes ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl, and with
+// local_thread_store_compression = true it rewrites them to rollout-*.jsonl.zst
+// in place — the whole history, not just new sessions. An adapter that only
+// matched ".jsonl" would therefore see 13 sessions on a machine that has 16,388,
+// and `--prune` would then delete the 16,375 it could not read.
+func codexLogName(name string) (compressed, ok bool) {
+	if !strings.HasPrefix(name, "rollout-") {
+		return false, false
+	}
+	switch {
+	case strings.HasSuffix(name, ".jsonl.zst"):
+		return true, true
+	case strings.HasSuffix(name, ".jsonl"):
+		return false, true
+	}
+	return false, false
+}
+
 type CodexAdapter struct {
 	Root string
+	// More holds other directories of rollouts: ~/.codex/archived_sessions,
+	// where `codex` moves a session it archives. One source over both keeps
+	// a moved session at its codex:<id> key instead of indexing it twice.
+	More []string
 	// batchSessions caps sessions per ingest batch (0 = default). Test-only.
 	batchSessions int
 }
 
-func (a *CodexAdapter) ID() string      { return "codex" }
-func (a *CodexAdapter) Available() bool { _, err := os.Stat(a.Root); return err == nil }
+func (a *CodexAdapter) ID() string { return "codex" }
+
+func (a *CodexAdapter) roots() []string { return append([]string{a.Root}, a.More...) }
+
+// walk visits every file under the roots; fn returning io.EOF ends the walk.
+func (a *CodexAdapter) walk(fn fs.WalkDirFunc) error {
+	for _, root := range a.roots() {
+		if err := filepath.WalkDir(root, fn); err != nil {
+			if err == io.EOF {
+				return nil
+			}
+			return err
+		}
+	}
+	return nil
+}
+func (a *CodexAdapter) Available() bool {
+	for _, r := range a.roots() {
+		if _, err := os.Stat(r); err == nil {
+			return true
+		}
+	}
+	return false
+}
 
 func (a *CodexAdapter) Scan(ctx context.Context, prev string) ([]Session, []Message, string, error) {
 	return collectScan(ctx, a, prev)
@@ -32,64 +77,82 @@ func (a *CodexAdapter) ScanStream(ctx context.Context, prev string, emit EmitFun
 	nextMap := map[string]fileState{}
 	be := newBatchEmitter(emit, func() string { return encodeFileCkpt(nextMap) }, a.batchSessions)
 
-	err := filepath.WalkDir(a.Root, func(path string, d fs.DirEntry, err error) error {
-		if cErr := ctx.Err(); cErr != nil {
-			return cErr
-		}
-		if err != nil || d.IsDir() {
-			return nil
-		}
-		name := d.Name()
-		if !strings.HasPrefix(name, "rollout-") || !strings.HasSuffix(name, ".jsonl") {
-			return nil
-		}
-		st, statErr := d.Info()
-		if statErr != nil {
-			return nil
-		}
-		size, mtime := st.Size(), st.ModTime().UnixNano()
-		prevSt, ok := prevMap[path]
+	logs := newSessionLogs(be, prevMap, nextMap, func(path string) (logRead, error) { return a.readWhole(ctx, path) })
 
-		if ok && prevSt.Size == size && prevSt.MTime == mtime {
-			nextMap[path] = prevSt
-			return nil
-		}
-		if ok && prevSt.SID != "" && size > prevSt.Size && prevSt.Offset <= size {
-			if p, e := a.parse(ctx, path, prevSt.Offset, prevSt.Idx, prevSt.SID, true); e == nil {
-				nextMap[path] = fileState{Size: size, MTime: mtime, Offset: p.endOffset, Idx: p.nextIdx, SID: prevSt.SID}
-				if len(p.msgs) == 0 {
-					return nil // grew by non-message lines; nothing new to index
-				}
-				s := p.session(prevSt.SID)
-				s.Append = true
-				s.StartedAt, s.Project, s.Title = 0, "", ""
-				return be.add(s, p.msgs)
+	err := scanTwice(func(fn func(string, fs.DirEntry) error) error {
+		return a.walk(func(path string, d fs.DirEntry, err error) error {
+			if cErr := ctx.Err(); cErr != nil {
+				return cErr
 			}
-		}
-
-		p, e := a.parse(ctx, path, 0, 0, "", true)
-		if e != nil || p.sessID == "" || len(p.msgs) == 0 {
-			// Nothing indexed: no SID, so growth re-reads in full (see pi.go).
-			nextMap[path] = fileState{Size: size, MTime: mtime}
-			return nil
-		}
-		nextMap[path] = fileState{Size: size, MTime: mtime, Offset: p.endOffset, Idx: p.nextIdx, SID: p.sessID}
-		return be.add(p.session(p.sessID), p.msgs)
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			return fn(path, d)
+		})
+	}, func(path string, d fs.DirEntry) error {
+		return a.scanFile(ctx, path, d, logs)
 	})
 	if err != nil {
 		return err
 	}
-	return be.flush()
+	return logs.finish()
+}
+
+// scanFile indexes one rollout the walk listed.
+func (a *CodexAdapter) scanFile(ctx context.Context, path string, d fs.DirEntry, logs *sessionLogs) error {
+	compressed, isLog := codexLogName(d.Name())
+	if !isLog {
+		return nil
+	}
+	st, statErr := d.Info()
+	if statErr != nil {
+		return errMoved
+	}
+	size, mtime := st.Size(), st.ModTime().UnixNano()
+	prevSt, ok := logs.state(path)
+
+	if ok && prevSt.Size == size && prevSt.MTime == mtime {
+		logs.next[path] = prevSt
+		return nil
+	}
+	// A compressed log cannot be resumed at a byte offset: the offset is in
+	// the decompressed stream, not in the file. Changed .zst files are
+	// reparsed in full; the size+mtime check above still skips them when
+	// they have not changed.
+	if !compressed && ok && prevSt.SID != "" && size > prevSt.Size && prevSt.Offset <= size {
+		if p, e := a.parse(ctx, path, prevSt.Offset, prevSt.Idx, prevSt.SID, true); e == nil {
+			s := p.session(prevSt.SID)
+			s.Append = true
+			s.StartedAt, s.Project, s.Title = 0, "", ""
+			return logs.append(path, fileState{Size: size, MTime: mtime, Offset: p.endOffset, Idx: p.nextIdx, SID: prevSt.SID}, s, p.msgs)
+		}
+	}
+	return logs.replace(path)
+}
+
+// readWhole reads a rollout from its start.
+func (a *CodexAdapter) readWhole(ctx context.Context, path string) (logRead, error) {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return logRead{path: path}, err
+	}
+	p, err := a.parse(ctx, path, 0, 0, "", true)
+	r := logRead{path: path, sess: p.session(p.sessID), msgs: p.msgs,
+		st: fileState{Size: st.Size(), MTime: st.ModTime().UnixNano(), Offset: p.endOffset, Idx: p.nextIdx, SID: p.sessID}}
+	if zstLog(path) {
+		r.st.Offset = 0 // an offset into the stream is not one into the file
+	}
+	return r, err
 }
 
 func (a *CodexAdapter) Fetch(ctx context.Context, sourceID string) ([]Message, error) {
 	suffix := sourceID + ".jsonl"
 	var found string
-	_ = filepath.WalkDir(a.Root, func(path string, d fs.DirEntry, err error) error {
+	_ = a.walk(func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return nil
 		}
-		if strings.HasSuffix(d.Name(), suffix) {
+		if strings.HasSuffix(d.Name(), suffix) || strings.HasSuffix(d.Name(), suffix+".zst") {
 			found = path
 			return io.EOF
 		}
@@ -99,6 +162,9 @@ func (a *CodexAdapter) Fetch(ctx context.Context, sourceID string) ([]Message, e
 		return nil, fmt.Errorf("codex session %s not found", sourceID)
 	}
 	res, err := a.parse(ctx, found, 0, 0, sourceID, false)
+	if err != nil && zstDamaged(err) && len(res.msgs) > 0 {
+		return res.msgs, nil // what decoded, as the index has it
+	}
 	return res.msgs, err
 }
 
@@ -127,19 +193,14 @@ func (p codexParse) session(sourceID string) Session {
 
 func (a *CodexAdapter) parse(ctx context.Context, path string, startOffset int64, startIdx int, knownSID string, truncate bool) (codexParse, error) {
 	res := codexParse{sessID: knownSID, nextIdx: startIdx}
-	fh, err := os.Open(path)
+	src, done, err := openLog(path, startOffset)
 	if err != nil {
 		return res, err
 	}
-	defer fh.Close()
-	if startOffset > 0 {
-		if _, err := fh.Seek(startOffset, io.SeekStart); err != nil {
-			return res, err
-		}
-	}
+	defer done()
 	idx := startIdx
 	callNames := map[string]string{} // call_id -> tool name, for attributing outputs
-	consumed, err := scanLines(ctx, fh, func(line []byte) error {
+	consumed, err := scanLines(ctx, src, func(line []byte) error {
 		var ev CodexEvent
 		if JSONUnmarshal(line, &ev) != nil {
 			return nil

@@ -148,7 +148,12 @@ func (a *luaAdapter) walkFiles(ctx context.Context, fn func(path string, d fs.Di
 				}
 				return nil
 			}
-			ok, _ := filepath.Match(a.man.glob, d.Name())
+			name := d.Name()
+			if a.man.kind == "line" && zstLog(name) {
+				// A line log compressed in place (<name>.zst) reads the same.
+				name = strings.TrimSuffix(name, ".zst")
+			}
+			ok, _ := filepath.Match(a.man.glob, name)
 			if !ok {
 				return nil
 			}
@@ -185,13 +190,16 @@ func (a *luaAdapter) ScanStream(ctx context.Context, prev string, emit EmitFunc)
 	nextMap := map[string]fileState{}
 	be := newBatchEmitter(emit, func() string { return encodeFileCkpt(nextMap) }, a.batchSessions)
 
-	err = a.walkFiles(ctx, func(path string, d fs.DirEntry) error {
+	logs := newSessionLogs(be, prevMap, nextMap, func(path string) (logRead, error) { return a.readWhole(ctx, L, mod, path) })
+
+	walk := func(fn func(string, fs.DirEntry) error) error { return a.walkFiles(ctx, fn) }
+	err = scanTwice(walk, func(path string, d fs.DirEntry) error {
 		st, sErr := d.Info()
 		if sErr != nil {
-			return nil
+			return errMoved
 		}
 		size, mtime := st.Size(), st.ModTime().UnixNano()
-		prevSt, ok := prevMap[path]
+		prevSt, ok := logs.state(path)
 		if ok && prevSt.Size == size && prevSt.MTime == mtime {
 			nextMap[path] = prevSt // unchanged — keep the watermark, skip work
 			return nil
@@ -205,7 +213,7 @@ func (a *luaAdapter) ScanStream(ctx context.Context, prev string, emit EmitFunc)
 		var e error
 		switch a.man.kind {
 		case "line":
-			e = a.streamLineFile(L, mod, path, size, mtime, prevSt, ok, nextMap, be)
+			e = a.streamLineFile(L, mod, path, size, mtime, prevSt, ok, logs)
 		default: // "file"
 			e = a.streamWholeFile(L, mod, path, size, mtime, nextMap, be)
 		}
@@ -216,7 +224,7 @@ func (a *luaAdapter) ScanStream(ctx context.Context, prev string, emit EmitFunc)
 	if err != nil {
 		return err
 	}
-	return be.flush()
+	return logs.finish()
 }
 
 // streamWholeFile re-reads a changed file in full and hands its bytes to the
@@ -236,29 +244,38 @@ func (a *luaAdapter) streamWholeFile(L *lua.LState, mod *lua.LTable, path string
 
 // streamLineFile parses a JSONL file line-by-line via the plugin's line()
 // transform, resuming from the last byte offset when the file only grew.
-func (a *luaAdapter) streamLineFile(L *lua.LState, mod *lua.LTable, path string, size, mtime int64, prevSt fileState, hadPrev bool, nextMap map[string]fileState, be *batchEmitter) error {
-	if hadPrev && prevSt.SID != "" && size > prevSt.Size && prevSt.Offset <= size {
+func (a *luaAdapter) streamLineFile(L *lua.LState, mod *lua.LTable, path string, size, mtime int64, prevSt fileState, hadPrev bool, logs *sessionLogs) error {
+	// A .zst log has no file offset to resume at (openLog): read it whole.
+	if hadPrev && !zstLog(path) && prevSt.SID != "" && size > prevSt.Size && prevSt.Offset <= size {
 		p, err := a.callLine(L, mod, path, prevSt.Offset, prevSt.Idx, prevSt.SID, mtime/1e6, true)
 		if err == nil {
-			nextMap[path] = fileState{Size: size, MTime: mtime, Offset: p.endOffset, Idx: p.nextIdx, SID: prevSt.SID}
-			if len(p.msgs) == 0 {
-				return nil // grew by non-message lines; nothing new to index
-			}
 			s := p.session(a.man.id, prevSt.SID)
 			s.Append = true
 			s.StartedAt, s.Project, s.Title = 0, "", ""
-			return be.add(s, p.msgs)
+			return logs.append(path, fileState{Size: size, MTime: mtime, Offset: p.endOffset, Idx: p.nextIdx, SID: prevSt.SID}, s, p.msgs)
 		}
 	}
+	return logs.replace(path)
+}
 
-	p, err := a.callLine(L, mod, path, 0, 0, "", mtime/1e6, true)
-	if err != nil || p.sessID == "" || len(p.msgs) == 0 {
-		// Nothing indexed: no SID, so growth re-reads in full (see pi.go).
-		nextMap[path] = fileState{Size: size, MTime: mtime}
-		return nil
+// readWhole reads a JSONL file from its start, in the time one file may take.
+func (a *luaAdapter) readWhole(ctx context.Context, L *lua.LState, mod *lua.LTable, path string) (logRead, error) {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return logRead{path: path}, err
 	}
-	nextMap[path] = fileState{Size: size, MTime: mtime, Offset: p.endOffset, Idx: p.nextIdx, SID: p.sessID}
-	return be.add(p.session(a.man.id, p.sessID), p.msgs)
+	fileCtx, cancel := context.WithTimeout(ctx, luaFileTimeout)
+	defer cancel()
+	L.SetContext(fileCtx)
+	defer L.SetContext(ctx)
+	mtime := st.ModTime().UnixNano()
+	p, err := a.callLine(L, mod, path, 0, 0, "", mtime/1e6, true)
+	r := logRead{path: path, sess: p.session(a.man.id, p.sessID), msgs: p.msgs,
+		st: fileState{Size: st.Size(), MTime: mtime, Offset: p.endOffset, Idx: p.nextIdx, SID: p.sessID}}
+	if zstLog(path) {
+		r.st.Offset = 0
+	}
+	return r, err
 }
 
 // session assembles the Session a line-kind parse produced, carrying over the
@@ -305,7 +322,7 @@ func (a *luaAdapter) Fetch(ctx context.Context, sourceID string) (msgs []Message
 		switch a.man.kind {
 		case "line":
 			p, e := a.callLine(L, mod, path, 0, 0, "", 0, false)
-			if e == nil && p.sessID == sourceID {
+			if (e == nil || zstDamaged(e) && len(p.msgs) > 0) && p.sessID == sourceID {
 				found = p.msgs
 				return fs.SkipAll
 			}
@@ -437,21 +454,16 @@ func (a *luaAdapter) callLine(L *lua.LState, mod *lua.LTable, path string, start
 	if !ok {
 		return res, fmt.Errorf("plugin %s: no line() function", a.man.id)
 	}
-	fh, err := os.Open(path)
+	fh, done, err := openLog(path, startOffset)
 	if err != nil {
 		return res, err
 	}
-	defer fh.Close()
-	if startOffset > 0 {
-		if _, err := fh.Seek(startOffset, 0); err != nil {
-			return res, err
-		}
-	}
+	defer done()
 
 	state := L.NewTable()
 	state.RawSetString("path", lua.LString(path))
-	state.RawSetString("name", lua.LString(filepath.Base(path)))
-	state.RawSetString("basename", lua.LString(stem(filepath.Base(path))))
+	state.RawSetString("name", lua.LString(logName(path)))
+	state.RawSetString("basename", lua.LString(stem(logName(path))))
 	state.RawSetString("dir", lua.LString(filepath.Dir(path)))
 	state.RawSetString("mtime", lua.LNumber(mtimeMs))
 	if knownSID != "" {

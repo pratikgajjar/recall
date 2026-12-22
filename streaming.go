@@ -1,6 +1,8 @@
 package main
 
-import "context"
+import (
+	"context"
+)
 
 // StreamingAdapter is an optional capability for adapters that can emit results
 // in batches. It lets indexing commit checkpoints as it goes — bounding memory
@@ -50,6 +52,7 @@ type batchEmitter struct {
 	maxSessions int
 	sessions    []Session
 	msgs        []Message
+	flushes     int // batches emitted
 }
 
 // newBatchEmitter builds an emitter. maxSessions <= 0 uses the default; the
@@ -65,6 +68,10 @@ func newBatchEmitter(emit EmitFunc, ckpt func() string, maxSessions int) *batchE
 func (b *batchEmitter) add(s Session, msgs []Message) error {
 	b.sessions = append(b.sessions, s)
 	b.msgs = append(b.msgs, msgs...)
+	return b.flushIfFull()
+}
+
+func (b *batchEmitter) flushIfFull() error {
 	if len(b.msgs) >= b.maxMessages || len(b.sessions) >= b.maxSessions {
 		return b.flush()
 	}
@@ -80,5 +87,6 @@ func (b *batchEmitter) flush() error {
 	}
 	b.sessions = nil
 	b.msgs = nil
+	b.flushes++
 	return nil
 }
