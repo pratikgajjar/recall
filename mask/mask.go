@@ -230,6 +230,35 @@ func Snippet(snippet, full, with string, cutStart bool) string {
 	return b.String()
 }
 
+// Cut returns s[from:to], a piece cut out of a longer text, with what the cut
+// leaves unrecognizable of a credential replaced by with: half a token, or a
+// value whose name stays behind. One the piece still shows whole stays as
+// written, for a later Text to find. cutStart is Snippet's.
+func Cut(s string, from, to int, with string, cutStart bool) string {
+	found, piece := spans(s), s[from:to]
+	if cutStart {
+		found = merge(append(found, headSpans(s)...))
+	}
+	if len(found) == 0 {
+		return piece
+	}
+	own := spans(piece)
+	var lost []span
+	for _, f := range found {
+		f = span{max(f.from-from, 0), min(f.to, to) - from}
+		if f.from >= f.to || slices.ContainsFunc(own, func(o span) bool { return o.from <= f.from && f.to <= o.to }) {
+			continue
+		}
+		lost = append(lost, f)
+		for _, o := range own { // what is left of one hidden in part says nothing either
+			if o.from < f.to && f.from < o.to {
+				lost = append(lost, o)
+			}
+		}
+	}
+	return replace(piece, merge(lost), with)
+}
+
 // headSpans finds what a cut left at the start of s: the end of a word that
 // may be a token's, and of a private key's body.
 func headSpans(s string) []span {

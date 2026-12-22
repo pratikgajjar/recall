@@ -459,3 +459,28 @@ func TestCutKeyWithHeaders(t *testing.T) {
 		t.Errorf("prose changed: %q", got)
 	}
 }
+
+// Every cut of a text shows no part of a credential that Text no longer finds
+// in the piece, and leaves one it still finds as written.
+func TestCut(t *testing.T) {
+	gh, aws := "ghp_"+made(51, alnum, 36), made(52, alnum, 38)+"a7"
+	for _, c := range []struct{ text, secret string }{
+		{"push with " + gh + " now", gh},
+		{"push with " + gh[:20] + "\n    " + gh[20:] + " now", gh},
+		{"id " + "AK" + "IAZQ3DRSTUVWXY2345 " + aws + " in the console", aws},
+		{"DB_PASSWORD=" + made(53, alnum, 24) + " and more", made(53, alnum, 24)},
+		{"# app\npassword:\n" + made(54, alnum, 24) + "\nuser: app", made(54, alnum, 24)},
+	} {
+		whole := Text(c.text, "***")
+		for i := 0; i <= len(c.text); i++ {
+			for _, piece := range []string{Cut(c.text, 0, i, "***", false), Cut(c.text, i, len(c.text), "***", false)} {
+				if got := Text(piece, "***"); leaks(got, c.secret) {
+					t.Errorf("cut at %d of %q: %q", i, whole, got)
+				}
+			}
+		}
+		if got := Cut(c.text, 1, len(c.text)-1, "***", false); got != c.text[1:len(c.text)-1] {
+			t.Errorf("a whole credential changed: %q", got)
+		}
+	}
+}
