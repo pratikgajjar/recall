@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -172,6 +173,7 @@ func TestFindWithSovaDownSaysSo(t *testing.T) {
 func TestFindWithNoStoreIsSilent(t *testing.T) {
 	t.Setenv("RECALL_SOVA_URL", "")
 	t.Setenv("SOVA_URL", "")
+	noSovaOnPath(t)
 	s := newSearcher(localIndex(t, "walrus in codex"))
 	s.sova.URL = "http://127.0.0.1:1" // the default URL, with nothing listening
 	if s.sova.Configured {
@@ -182,6 +184,31 @@ func TestFindWithNoStoreIsSilent(t *testing.T) {
 		t.Fatalf("hits = %+v, %v", hits, err)
 	}
 	if len(s.notes) != 0 {
+		t.Fatalf("notes = %v", s.notes)
+	}
+}
+
+func noSovaOnPath(t *testing.T) {
+	t.Helper()
+	old := lookPath
+	lookPath = func(string) (string, error) { return "", exec.ErrNotFound }
+	t.Cleanup(func() { lookPath = old })
+}
+
+// The sova CLI on PATH means a store is expected here, even before any
+// session of this machine was stored (one born in the store leaves no file).
+func TestFindWithSovaOnPathAndStoreDownSaysSo(t *testing.T) {
+	t.Setenv("RECALL_SOVA_URL", "")
+	t.Setenv("SOVA_URL", "")
+	old := lookPath
+	lookPath = func(string) (string, error) { return "/usr/local/bin/sova", nil }
+	t.Cleanup(func() { lookPath = old })
+	s := newSearcher(localIndex(t, "walrus in codex"))
+	s.sova.URL = "http://127.0.0.1:1"
+	if _, err := s.Search("walrus", SearchOpts{Limit: 10}); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.notes) != 1 {
 		t.Fatalf("notes = %v", s.notes)
 	}
 }
@@ -200,6 +227,7 @@ func TestFindWithStoredSessionsAndStoreDownSaysSo(t *testing.T) {
 	if _, _, _, err := ad.Scan(context.Background(), ""); err != nil || !ad.sawStored {
 		t.Fatalf("scan: sawStored=%v err=%v", ad.sawStored, err)
 	}
+	noSovaOnPath(t)
 	ix := localIndex(t, "walrus in codex")
 	if err := ix.SetMeta(metaStoreKeeps, "1"); err != nil {
 		t.Fatal(err)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os/exec"
 	"sort"
 	"strings"
 	"syscall"
@@ -202,11 +203,19 @@ func leaveToSova(ctx context.Context, ix *Index) error {
 const metaStoreKeeps = "store_keeps_pi"
 
 // storeExpected reports whether this machine has a session store: one named
-// in the env, or stored sessions seen while indexing. Sova's own CLI uses the
-// default URL with no env set, so the env alone misses its users.
+// in the env, the sova CLI on PATH, or stored sessions seen while indexing.
+// Sova's own CLI uses the default URL with no env set, so the env alone
+// misses its users; a session born in the store leaves no file at all.
 func (s *searcher) storeExpected() bool {
-	return s.sova.Configured || s.ix.GetMeta(metaStoreKeeps) != ""
+	if s.sova.Configured || s.ix.GetMeta(metaStoreKeeps) != "" {
+		return true
+	}
+	_, err := lookPath("sova")
+	return err == nil
 }
+
+// lookPath is exec.LookPath; tests replace it.
+var lookPath = exec.LookPath
 
 // nothingListens reports whether err is a refused connect: no store at that
 // address. A store that answers with an error (an old Sova without /search,
