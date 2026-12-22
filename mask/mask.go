@@ -69,9 +69,11 @@ func JSON(raw []byte, with string) []byte {
 	at, name := 0, ""
 	// in holds the open brackets: an array's elements all go by its name, and
 	// {"name": "DB_PASSWORD", "value": …} names one field in another.
+	// An argument after a flag, or to curl, reads as on its command line.
 	type bracket struct {
-		array       bool
-		name, label string
+		array             bool
+		name, label, flag string
+		curl              bool
 	}
 	in := []bracket{{}}
 	for i := 0; i < len(raw); {
@@ -132,6 +134,21 @@ func JSON(raw []byte, with string) []byte {
 				masked = Value(top.label, s, with)
 			default:
 				masked = Value(name, s, with)
+				before := ""
+				if top.curl {
+					before = `"curl", `
+				}
+				if top.flag != "" {
+					before += `"` + top.flag + `", `
+				}
+				for _, line := range [][2]string{{before + `"`, `"`}, {top.flag + " ", ""}} {
+					if before == "" || masked != s {
+						break
+					}
+					if v, ok := strings.CutPrefix(Text(line[0]+s+line[1], with), line[0]); ok {
+						masked = strings.TrimSuffix(v, line[1])
+					}
+				}
 			}
 			if masked != s {
 				var enc bytes.Buffer // < and > stay: with may hold them
@@ -142,6 +159,10 @@ func JSON(raw []byte, with string) []byte {
 				at = end
 			}
 		}
+		if top.flag = ""; top.array && flagName.MatchString(s) {
+			top.flag = s
+		}
+		top.curl = top.curl || top.array && len(s) < 200 && strings.HasSuffix(strings.TrimSuffix(s, ".exe"), "curl")
 		if isKey {
 			name = s
 		} else if strings.EqualFold(name, "name") || strings.EqualFold(name, "key") {
@@ -340,6 +361,130 @@ func at(re *regexp.Regexp, s string) (span, bool) {
 	return f, true
 }
 
+// userFlag reads the u at s[i] as part of a flag that takes user:password
+// (-u, -U, --user, --proxy-user, or curl's cluster -sSu): where its value
+// starts, or 0, and whether curl is on its command.
+func userFlag(s string, i int) (value int, curl bool) {
+	dash, end := i, i+1 // the flag is s[dash:end]
+	switch {
+	case strings.HasSuffix(s[:i], "--proxy-"): // curl takes --proxy-u for it
+		dash = i - len("--proxy-")
+		for end < len(s) && end-i < 4 && s[end] == "user"[end-i] {
+			end++
+		}
+	case strings.HasPrefix(s[i:], "user") && strings.HasSuffix(s[:i], "-"):
+		dash, end = i-1, i+4
+		if strings.HasSuffix(s[:dash], "-") {
+			dash--
+		}
+	default: // the flags before it take no value
+		for dash > 0 && i-dash < 24 && strings.IndexByte("#012346aBfgGiIjJklLMnNOpqRsSvVZ", s[dash-1]) >= 0 {
+			dash--
+		}
+		if dash--; dash < 0 || s[dash] != '-' {
+			return 0, false
+		}
+	}
+	if dash > 0 && strings.IndexByte(" \t\r\n\"'`([{;,|&", s[dash-1]) < 0 {
+		return 0, false
+	}
+	quoted := dash > 0 && strings.IndexByte("\"'", s[dash-1]) >= 0
+	line := s[max(0, dash-500):dash]
+	for at := len(line); !quoted && at > 0; { // the command, over its continued lines
+		if at = strings.LastIndexByte(line[:at], '\n'); at >= 0 && !strings.HasSuffix(strings.TrimSuffix(line[:at], "\r"), `\`) {
+			line = line[at+1:]
+			break
+		}
+	}
+	curl = strings.Contains(line, "curl") || strings.Contains(line, "CURL")
+	if dash+1 < i && s[dash+1] != '-' && !curl {
+		return 0, false
+	}
+	if end >= len(s) {
+		return 0, false
+	}
+	if quoted && s[end] == s[dash-1] { // "-u", "bob:…" or '-u' 'bob:…'
+		end++
+		for end < len(s) && strings.IndexByte(", \t\r\n", s[end]) >= 0 {
+			end++
+		}
+		return end, curl
+	}
+	if strings.IndexByte(" \t=\"'", s[end]) < 0 && (end != i+1 || !curl && (dash == 0 || s[dash-1] != ' ' || dash+1 != i)) {
+		return 0, false // -ubob:password is curl's
+	}
+	return end + len(blank.FindString(s[end:min(len(s), end+100)])), curl
+}
+
+var numericUser = regexp.MustCompile(`[ =]\d+:$`) // docker run -u 1000:1000
+
+var flagName = regexp.MustCompile(`^-[\w-]{1,40}$`)
+
+// blank is what parts a flag from its value: a line may go on after a \,
+// and unescape writes its \r\n as two \n.
+var blank = regexp.MustCompile(`^(?:[ \t=]|\\[\r\n]?\n)*`)
+
+// userPassword is the password in the user:password at s[at:], a shell word:
+// quoted, or in part ("$USER":password, 'bob:'password).
+func userPassword(s string, at int, curl bool) (from, to int) {
+	const quotes = "\"'"
+	limit := min(len(s), at+window)
+	isQuote := func(i int) bool { return i < limit && strings.IndexByte(quotes, s[i]) >= 0 }
+	if at < limit && s[at] == '$' && isQuote(at+1) { // $'bob:…'
+		at++
+	}
+	var q byte
+	if isQuote(at) {
+		q = s[at]
+		at++
+	}
+	user, quoted, spaced := at, q != 0, false
+word:
+	for ; ; at++ {
+		if at >= limit || s[at] == '\n' {
+			return 0, 0
+		}
+		switch c := s[at]; {
+		case c == ':':
+			break word
+		case c == ' ' || c == '\t':
+			if q == 0 {
+				return 0, 0
+			}
+			spaced = true
+		case c == '\\' && q == 0 && at+1 < limit && s[at+1] == ' ': // Bob\ Smith
+			at++
+		case isQuote(at) && c == q && at+1 < limit && s[at+1] == ':':
+			q, spaced = 0, false
+		case isQuote(at) && (q == 0 || c == q || at+1 >= limit || !isWord(rune(s[at-1])) || !isWord(rune(s[at+1]))): // o'brien
+			return 0, 0
+		}
+	}
+	name := s[user:at]
+	if strings.HasPrefix(name, "+") && strings.Contains(name, "%") {
+		return 0, 0 // date -u +%H:%M
+	}
+	if name != "" && !quoted && !curl && strings.Trim(name, "0123456789") == "" && strings.IndexByte(" =", s[user-1]) >= 0 {
+		return 0, 0 // docker run -u 1000:1000
+	}
+	at++
+	if isQuote(at) && s[at] == q { // 'bob:'password
+		q = 0
+		at++
+	}
+	if q == 0 && isQuote(at) {
+		at++
+	}
+	to = limit
+	if n := strings.IndexAny(s[at:limit], " \t\r\n"+quotes); n >= 0 {
+		to = at + n
+	}
+	if spaced && (to >= len(s) || s[to] != q) {
+		return 0, 0 // a sentence
+	}
+	return at, to
+}
+
 func tokenByte(c byte) bool { return isWord(rune(c)) || strings.IndexByte("_-.+/=%", c) >= 0 }
 
 // edge says a word can start at i: also after an escape (\n) or a percent code.
@@ -360,7 +505,7 @@ var (
 	// or ?, which a port does not: http://host:3000?email=a@b has none.
 	userinfo = regexp.MustCompile(`^://([^\s/:@"'<>|]*):([^\s/@"'<>|]+)@[^\s@]`)
 	scheme   = regexp.MustCompile(`^(?i:asic|earer)(?:\s|\\?["'\x60]|\+|%20|:)+([\w.~+/%=-]+(?:\r?\n[ \t]*[A-Za-z0-9+/=]+)*)`)
-	curlUser = regexp.MustCompile(`^(?:-u|-user)[ =]*["']?[^\s:"'+][^\s:"']*:([^\s"']+)`)
+	userPair = regexp.MustCompile(`^(?:-u|-user)[ =]*["']?[^\s:"'+][^\s:"']*:([^\s"']+)`)
 	flag     = regexp.MustCompile(`^--([A-Za-z][\w-]*)[ \t]+["']?([^\s"']+)`)
 	words    = regexp.MustCompile(`\w{6,}`)
 	port     = regexp.MustCompile(`^\d{1,5}(?:[?#]|$)`)
@@ -647,14 +792,24 @@ func strong(s string, depth int) []span {
 			return 0
 		})
 	}
-	for _, name := range []string{" -u", "-user"} {
+	for _, name := range []string{" -u", "-user"} { // any flag that starts so: --userpwd=bob:…
 		each(s, name, func(i int) int {
 			if name == "-user" && (s[i-min(i, 1)] != '-' || i > 1 && !strings.ContainsAny(s[i-2:i-1], " \t\n'\"`(")) {
 				return 0 // -webkit-user-select: none
 			}
 			i += strings.IndexByte(name, '-')
-			if f, ok := at(curlUser, s[i:]); ok && random(s[i+f.from:i+f.to]) && !reference(s[i+f.from:i+f.to]) && !numericUser.MatchString(s[i:i+f.from]) {
+			if f, ok := at(userPair, s[i:]); ok && random(s[i+f.from:i+f.to]) && !reference(s[i+f.from:i+f.to]) && !numericUser.MatchString(s[i:i+f.from]) {
 				return add(i+f.from, i+f.to)
+			}
+			return 0
+		})
+	}
+	for _, lit := range []string{"u", "U"} {
+		each(s, lit, func(i int) int {
+			if at, curl := userFlag(s, i); at > 0 {
+				if from, to := userPassword(s, at, curl); to > from && random(s[from:to]) && !reference(s[from:to]) {
+					return add(from, to)
+				}
 			}
 			return 0
 		})
@@ -869,8 +1024,12 @@ func named(s string) []span {
 	}
 	each(s, "--", func(i int) int {
 		m := flag.FindStringSubmatchIndex(s[i:min(len(s), i+window)])
-		if m == nil {
-			return 0
+		if m == nil { // no other -- in a long name has its value in reach
+			end := i
+			for end < len(s) && (isWord(rune(s[end])) || s[end] == '_' || s[end] == '-') {
+				end++
+			}
+			return end - window
 		}
 		if v := s[i+m[4] : i+m[5]]; namedValue(s[i+m[2]:i+m[3]], v) == len(v) {
 			out = append(out, span{i + m[4], i + m[5]})
@@ -1185,9 +1344,8 @@ var (
 	kebab = regexp.MustCompile(`^[a-z]+\d{0,2}(?:-[a-z]+\d{0,2})+$`)
 	uuid  = regexp.MustCompile(`(?i)^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
 	// measure is a result, not a password: ≥95%, 12/15, 10:30:05.
-	measure     = regexp.MustCompile(`^(?:\d*\.\d+|[\d.]+:[\d:]+|[≥≤<>~±+]*\d[\d.,]*%|[≥≤~±]+\d[\d.,]*|\d+/\d+|\d+(?::\d+)+)$`)
-	numericUser = regexp.MustCompile(`[ =]\d+:$`)
-	variable    = regexp.MustCompile(`^(?:[A-Z][A-Z0-9_]*|[a-z_]+\d{0,3}[a-z_]*|[A-Za-z_]+\d{0,2})$`)
+	measure  = regexp.MustCompile(`^(?:\d*\.\d+|[\d.]+:[\d:]+|[≥≤<>~±+]*\d[\d.,]*%|[≥≤~±]+\d[\d.,]*|\d+/\d+|\d+(?::\d+)+)$`)
+	variable = regexp.MustCompile(`^(?:[A-Z][A-Z0-9_]*|[a-z_]+\d{0,3}[a-z_]*|[A-Za-z_]+\d{0,2})$`)
 )
 
 const ident, member = `[A-Za-z_$][\w$]*`, `(?:!?\.|::|->|\?\.)`
