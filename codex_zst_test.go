@@ -418,7 +418,8 @@ func TestMovingAColdLogKeepsTheSession(t *testing.T) {
 }
 
 // Logs that share a session id come, grow, are compressed, archived and back,
-// in any order between two scans, with both adapters and any batch size. An
+// in any order between two scans, with both adapters, any batch size, and scans
+// that stop halfway. An
 // incremental scan then holds every message a full scan finds, each once, and
 // none that is on no log.
 func TestSharedSessionIsWhatAFullScanFinds(t *testing.T) {
@@ -505,6 +506,16 @@ func TestSharedSessionIsWhatAFullScanFinds(t *testing.T) {
 						}
 					}
 					did = append(did, "scan")
+					if rnd.IntN(3) == 0 { // one that stops first, after some batches
+						left := rnd.IntN(3)
+						_ = ad.ScanStream(context.Background(), ckpt, func(ss []Session, mm []Message, next string) error {
+							if left--; left < 0 {
+								return errors.New("interrupted")
+							}
+							ckpt = next
+							return ix.IngestBatch(context.Background(), "codex", ss, mm)
+						})
+					}
 					if err := ad.ScanStream(context.Background(), ckpt, func(ss []Session, mm []Message, next string) error {
 						ckpt = next
 						return ix.IngestBatch(context.Background(), "codex", ss, mm)
@@ -548,6 +559,121 @@ func TestSharedSessionIsWhatAFullScanFinds(t *testing.T) {
 					}
 				}
 			})
+		}
+	}
+}
+
+// newSharedLogs is a codex source of either kind over live and archived, and a
+// scan of it into an index that reports the messages it then holds.
+func newSharedLogs(t *testing.T, kind string) (live, archived string, scan func(full bool) string, sent *int) {
+	root := t.TempDir()
+	live, archived = filepath.Join(root, "live"), filepath.Join(root, "archived")
+	for _, d := range []string{live, archived} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var ad StreamingAdapter = &CodexAdapter{Root: live, More: []string{archived}}
+	if kind == "lua" {
+		l := luaAdapterFor(t, "plugins/codex.lua", live)
+		l.man.roots, l.batchSessions = []string{live, archived}, 0
+		ad = l
+	}
+	ix, ckpt := newTestIndex(t), ""
+	sent = new(int)
+	return live, archived, func(full bool) string {
+		t.Helper()
+		if full {
+			ckpt = ""
+		}
+		if err := ad.ScanStream(context.Background(), ckpt, func(ss []Session, mm []Message, next string) error {
+			ckpt = next
+			*sent += len(mm)
+			return ix.IngestBatch(context.Background(), "codex", ss, mm)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var got string
+		if err := ix.DB().QueryRow(`SELECT coalesce(group_concat(text, ' '), '') FROM (SELECT text FROM messages_fts ORDER BY idx, text)`).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}, sent
+}
+
+func sharedLog(from, to int, prefix string) []string {
+	lines := []string{codexMeta("s1", "/w", "2026-05-01T10:00:00Z")}
+	for i := from; i < to; i++ {
+		lines = append(lines, codexMsg("user", fmt.Sprint(prefix, i), "2026-05-01T10:00:00Z"))
+	}
+	return lines
+}
+
+// Two copies of one log on disk, an old one restored to the archive say, are
+// two logs: the shorter does not replace the longer.
+func TestCopyOfALogKeepsTheLongerOne(t *testing.T) {
+	const name = "rollout-2026-05-01T10-00-00-s1.jsonl"
+	for _, kind := range []string{"go", "lua"} {
+		live, archived, scan, _ := newSharedLogs(t, kind)
+		writeLines(t, filepath.Join(live, name), sharedLog(0, 5, "m")...)
+		writeLines(t, filepath.Join(archived, name), sharedLog(0, 2, "m")...)
+		for _, full := range []bool{false, false, true} {
+			if got := scan(full); got != "m0 m1 m2 m3 m4" {
+				t.Errorf("%s, full %v: %s", kind, full, got)
+			}
+		}
+	}
+}
+
+// A log that cannot be read for one scan is read by the next that can.
+func TestUnreadableLogComesBack(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root reads everything")
+	}
+	for _, kind := range []string{"go", "lua"} {
+		for _, names := range [][2]string{{"a", "b"}, {"b", "a"}} {
+			live, _, scan, _ := newSharedLogs(t, kind)
+			long, short := filepath.Join(live, "rollout-"+names[0]+".jsonl"), filepath.Join(live, "rollout-"+names[1]+".jsonl")
+			writeLines(t, long, sharedLog(0, 5, "long")...)
+			writeLines(t, short, sharedLog(0, 2, "short")...)
+			want := scan(false)
+			if err := os.Chmod(long, 0); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(short)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(short+".zst", zstCompress(t, data), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(short); err != nil {
+				t.Fatal(err)
+			}
+			scan(false)
+			if err := os.Chmod(long, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if got := scan(false); got != want || !strings.Contains(got, "long4") {
+				t.Errorf("%s %v: %s; want %s", kind, names, got, want)
+			}
+		}
+	}
+}
+
+// A session with more logs than a batch holds is not read again for each.
+func TestManyLogsOfOneSessionStayLinear(t *testing.T) {
+	const logs, each = 60, 500
+	for _, kind := range []string{"go", "lua"} {
+		live, _, scan, sent := newSharedLogs(t, kind)
+		for i := range logs {
+			writeLines(t, filepath.Join(live, fmt.Sprintf("rollout-%03d.jsonl", i)), sharedLog(0, each+i, fmt.Sprintf("l%d-", i))...)
+		}
+		if got := scan(false); !strings.Contains(got, "l59-0 ") || !strings.HasSuffix(got, fmt.Sprintf("l59-%d", each+logs-2)) {
+			t.Errorf("%s: %.200s", kind, got)
+		}
+		if all := logs*each + logs*(logs-1)/2; *sent > 2*all {
+			t.Errorf("%s: %d messages indexed for %d", kind, *sent, all)
 		}
 	}
 }

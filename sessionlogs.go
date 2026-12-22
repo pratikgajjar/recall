@@ -1,8 +1,11 @@
 package main
 
 import (
+	"cmp"
+	"context"
 	"errors"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -33,6 +36,7 @@ type sessionLogs struct {
 
 	known   map[string][]string // session id -> its logs, of both scans
 	whole   map[string]bool     // sessions this scan has replaced
+	late    map[string]bool     // those to replace again when it ends
 	pending map[string]*pendingSession
 	flushed int // be.flushes when pending was started
 }
@@ -44,12 +48,17 @@ type pendingSession struct {
 	at       int       // its place in be.sessions
 }
 
-func (b *pendingSession) has(name string) bool {
-	return slices.ContainsFunc(b.logs, func(r logRead) bool { return logName(r.path) == name })
+// moved reports whether the batch holds the log at path under a name it had
+// before: archived, compressed, or back. A log of the same name that is still
+// on disk elsewhere is another log.
+func (b *pendingSession) moved(path string) bool {
+	return slices.ContainsFunc(b.logs, func(r logRead) bool {
+		return r.path == path || logName(r.path) == logName(path) && (gone(r.path) || supersededZst(r.path))
+	})
 }
 
 func newSessionLogs(be *batchEmitter, prev, next map[string]fileState, read func(string) (logRead, error)) *sessionLogs {
-	l := &sessionLogs{be: be, prev: prev, next: next, read: read, known: map[string][]string{}, whole: map[string]bool{}}
+	l := &sessionLogs{be: be, prev: prev, next: next, read: read, known: map[string][]string{}, whole: map[string]bool{}, late: map[string]bool{}}
 	for p, st := range prev {
 		if st.SID != "" {
 			l.known[st.SID] = append(l.known[st.SID], p)
@@ -79,8 +88,12 @@ func (l *sessionLogs) batch(sid string) *pendingSession {
 	return l.pending[sid]
 }
 
-// append adds the messages a log grew by.
-func (l *sessionLogs) append(s Session, msgs []Message) error {
+// append adds the messages the log at path grew by, up to state st.
+func (l *sessionLogs) append(path string, st fileState, s Session, msgs []Message) error {
+	if len(msgs) == 0 {
+		l.next[path] = st // grew by non-message lines; nothing new to index
+		return nil
+	}
 	if l.batch(s.SourceID) != nil {
 		if err := l.be.flush(); err != nil {
 			return err
@@ -88,14 +101,20 @@ func (l *sessionLogs) append(s Session, msgs []Message) error {
 	}
 	l.batch(s.SourceID)
 	l.pending[s.SourceID] = &pendingSession{appended: true}
+	l.next[path] = st // not before the flush, which saves next: it does not hold msgs
 	return l.be.add(s, msgs)
 }
 
 // replace reads the log at path whole and indexes its session anew.
 func (l *sessionLogs) replace(path string) error {
 	r, err := l.read(path)
-	if errors.Is(err, fs.ErrNotExist) {
+	var unread *fs.PathError
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
 		return errMoved
+	case errors.As(err, &unread):
+		delete(l.next, path) // no state: the next scan tries again
+		return nil
 	}
 	sid := r.sess.SourceID
 	if err != nil && !zstDamaged(err) || sid == "" || len(r.msgs) == 0 {
@@ -103,19 +122,42 @@ func (l *sessionLogs) replace(path string) error {
 		l.next[path] = fileState{Size: r.st.Size, MTime: r.st.MTime}
 		return nil
 	}
-	name := logName(path)
-	// The same log under its old name: what the batch has of it would be
-	// merged with this, and its state would be stale if it moved back.
-	for _, p := range l.known[sid] {
-		if p != path && logName(p) == name && (gone(p) || strings.TrimSuffix(p, ".zst") == strings.TrimSuffix(path, ".zst")) {
-			delete(l.next, p)
-		}
+	b := l.batch(sid)
+	if l.whole[sid] && (b == nil || b.appended || b.moved(path)) {
+		// Already replaced, and flushed, or this log is in the batch under an
+		// old name. All the session's logs are due again: once, at the end.
+		delete(l.next, path)
+		l.saw(sid, path)
+		l.late[sid] = true
+		return nil
 	}
-	if b := l.batch(sid); b != nil && (b.appended || b.has(name)) {
+	if b != nil && b.appended {
 		if err := l.be.flush(); err != nil {
 			return err
 		}
 	}
+	l.add(r, err)
+	return l.addOthers(sid)
+}
+
+// finish indexes the sessions left for the end of the scan and flushes.
+func (l *sessionLogs) finish() error {
+	for _, sid := range slices.Sorted(maps.Keys(l.late)) {
+		if l.batch(sid) != nil {
+			if err := l.be.flush(); err != nil {
+				return err
+			}
+		}
+		if err := l.addOthers(sid); err != nil {
+			return err
+		}
+	}
+	return l.be.flush()
+}
+
+// add puts one log read whole in the session's batch.
+func (l *sessionLogs) add(r logRead, err error) {
+	sid := r.sess.SourceID
 	b := l.batch(sid)
 	if b == nil {
 		b = &pendingSession{at: len(l.be.sessions)}
@@ -123,49 +165,64 @@ func (l *sessionLogs) replace(path string) error {
 		l.be.sessions = append(l.be.sessions, r.sess)
 	}
 	b.logs = append(b.logs, r)
-	l.keep(r, err)
-	others := slices.Clone(l.known[sid])
-	slices.Sort(others) // a plain log before its .zst
-	for _, p := range others {
-		if b.has(logName(p)) || gone(p) || supersededZst(p) {
-			continue
-		}
-		o, err := l.read(p)
-		if err != nil && !zstDamaged(err) || o.sess.SourceID != sid || len(o.msgs) == 0 {
-			continue // its own visit deals with it
-		}
-		b.logs = append(b.logs, o)
-		l.keep(o, err)
-	}
 	l.whole[sid] = true
-	// Where two logs have a message at one index ingest takes the later one:
-	// order them by name (Codex starts it with the time), not by when they
-	// were read.
-	slices.SortStableFunc(b.logs, func(a, b logRead) int { return strings.Compare(logName(a.path), logName(b.path)) })
-	if len(b.logs) > 1 {
-		l.be.msgs = slices.DeleteFunc(l.be.msgs, func(m Message) bool { return m.SourceID == sid })
-	}
-	lead := b.logs[0]
-	for _, r := range b.logs {
-		l.be.msgs = append(l.be.msgs, r.msgs...)
-		if r.leads(lead) {
-			lead = r
-		}
-	}
-	l.be.sessions[b.at] = lead.sess
-	return l.be.flushIfFull()
-}
-
-// keep saves what was read of a log. A damaged one (a .zst cut short, or a
-// partial copy) saves no state: what decoded is indexed, and the next scan
-// reads it again.
-func (l *sessionLogs) keep(r logRead, err error) {
+	l.saw(sid, r.path)
 	if err == nil {
 		l.next[r.path] = r.st
 	} else {
+		// Damaged: a .zst cut short, or a partial copy. What decoded is
+		// indexed, and no state is saved, so the next scan reads it again.
 		delete(l.next, r.path)
 	}
-	l.saw(r.sess.SourceID, r.path)
+}
+
+// addOthers adds the session's logs on disk that its batch does not hold yet,
+// and puts the batch in order.
+func (l *sessionLogs) addOthers(sid string) error {
+	for _, p := range slices.Clone(l.known[sid]) {
+		b := l.batch(sid)
+		if b != nil && slices.ContainsFunc(b.logs, func(r logRead) bool { return r.path == p }) {
+			continue
+		}
+		// Until it is added the index holds nothing of it: no state, so that
+		// a log that is back, or readable again, is read.
+		delete(l.next, p)
+		if supersededZst(p) {
+			continue
+		}
+		r, err := l.read(p)
+		if errors.Is(err, context.Canceled) {
+			return err
+		}
+		if err != nil && !zstDamaged(err) || r.sess.SourceID != sid || len(r.msgs) == 0 {
+			continue
+		}
+		l.add(r, err)
+	}
+	b := l.batch(sid)
+	if b == nil {
+		return nil // all gone
+	}
+	// Where two logs have a message at one index ingest takes the later one:
+	// order them by name (Codex starts it with the time), not by when they
+	// were read. Of two copies of one log the longer comes last.
+	slices.SortStableFunc(b.logs, func(a, b logRead) int {
+		return cmp.Or(strings.Compare(logName(a.path), logName(b.path)), cmp.Compare(len(a.msgs), len(b.msgs)))
+	})
+	if len(b.logs) > 1 {
+		l.be.msgs = slices.DeleteFunc(l.be.msgs, func(m Message) bool { return m.SourceID == sid })
+		lead := b.logs[0]
+		for _, r := range b.logs {
+			l.be.msgs = append(l.be.msgs, r.msgs...)
+			if r.leads(lead) {
+				lead = r
+			}
+		}
+		l.be.sessions[b.at] = lead.sess
+	} else {
+		l.be.msgs = append(l.be.msgs, b.logs[0].msgs...)
+	}
+	return l.be.flushIfFull()
 }
 
 // saw notes that the log at path is one of the session's.

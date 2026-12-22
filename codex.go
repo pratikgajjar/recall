@@ -95,7 +95,7 @@ func (a *CodexAdapter) ScanStream(ctx context.Context, prev string, emit EmitFun
 	if err != nil {
 		return err
 	}
-	return be.flush()
+	return logs.finish()
 }
 
 // scanFile indexes one rollout the walk listed.
@@ -121,14 +121,10 @@ func (a *CodexAdapter) scanFile(ctx context.Context, path string, d fs.DirEntry,
 	// they have not changed.
 	if !compressed && ok && prevSt.SID != "" && size > prevSt.Size && prevSt.Offset <= size {
 		if p, e := a.parse(ctx, path, prevSt.Offset, prevSt.Idx, prevSt.SID, true); e == nil {
-			logs.next[path] = fileState{Size: size, MTime: mtime, Offset: p.endOffset, Idx: p.nextIdx, SID: prevSt.SID}
-			if len(p.msgs) == 0 {
-				return nil // grew by non-message lines; nothing new to index
-			}
 			s := p.session(prevSt.SID)
 			s.Append = true
 			s.StartedAt, s.Project, s.Title = 0, "", ""
-			return logs.append(s, p.msgs)
+			return logs.append(path, fileState{Size: size, MTime: mtime, Offset: p.endOffset, Idx: p.nextIdx, SID: prevSt.SID}, s, p.msgs)
 		}
 	}
 	return logs.replace(path)

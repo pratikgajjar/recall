@@ -224,7 +224,7 @@ func (a *luaAdapter) ScanStream(ctx context.Context, prev string, emit EmitFunc)
 	if err != nil {
 		return err
 	}
-	return be.flush()
+	return logs.finish()
 }
 
 // streamWholeFile re-reads a changed file in full and hands its bytes to the
@@ -249,14 +249,10 @@ func (a *luaAdapter) streamLineFile(L *lua.LState, mod *lua.LTable, path string,
 	if hadPrev && !zstLog(path) && prevSt.SID != "" && size > prevSt.Size && prevSt.Offset <= size {
 		p, err := a.callLine(L, mod, path, prevSt.Offset, prevSt.Idx, prevSt.SID, mtime/1e6, true)
 		if err == nil {
-			logs.next[path] = fileState{Size: size, MTime: mtime, Offset: p.endOffset, Idx: p.nextIdx, SID: prevSt.SID}
-			if len(p.msgs) == 0 {
-				return nil // grew by non-message lines; nothing new to index
-			}
 			s := p.session(a.man.id, prevSt.SID)
 			s.Append = true
 			s.StartedAt, s.Project, s.Title = 0, "", ""
-			return logs.append(s, p.msgs)
+			return logs.append(path, fileState{Size: size, MTime: mtime, Offset: p.endOffset, Idx: p.nextIdx, SID: prevSt.SID}, s, p.msgs)
 		}
 	}
 	return logs.replace(path)
