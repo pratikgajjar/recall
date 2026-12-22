@@ -436,3 +436,26 @@ func TestLinear(t *testing.T) {
 		}
 	}
 }
+
+// A key cut before its END, with the header lines an encrypted or a PGP one
+// has before its body, shows none of the body.
+func TestCutKeyWithHeaders(t *testing.T) {
+	line := strings.Repeat("Zq7Xk2VbR4", 7)[:64]
+	for _, nl := range []string{"\n", "\r\n", `\n`} {
+		for _, head := range []string{
+			"-----BEGIN RSA PRIVATE KEY-----" + nl + "Proc-Type: 4,ENCRYPTED" + nl + "DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF" + nl + nl,
+			"-----BEGIN PGP PRIVATE KEY BLOCK-----" + nl + "Version: GnuPG v2" + nl + nl,
+			"-----BEGIN PGP PRIVATE KEY BLOCK-----" + nl + nl,
+		} {
+			for _, body := range []string{line[:20], line + nl + line + nl + line[:7]} {
+				if got := Text("key: "+head+body, "***"); strings.Contains(got, line[:8]) || !strings.HasPrefix(got, "key: -----BEGIN") {
+					t.Errorf("%q", got)
+				}
+			}
+		}
+	}
+	const prose = "-----BEGIN PRIVATE KEY-----\nNote: this is how a key starts"
+	if got := Text(prose, "***"); got != prose {
+		t.Errorf("prose changed: %q", got)
+	}
+}

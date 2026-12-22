@@ -353,7 +353,7 @@ func edge(s string, i int) bool {
 var (
 	awsSecret = regexp.MustCompile(`[A-Za-z0-9/+]{40,}`)
 	pemWhole  = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(.*?)-----END [A-Z0-9 ]*PRIVATE KEY`)
-	pemOpen   = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----((?:(?:\s|\\[nr])*[A-Za-z0-9+/=]{4,})+)`)
+	pemOpen   = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:(?:\s|\\[nr])*[A-Z][A-Za-z-]+: [^\r\n\\]*)*((?:(?:\s|\\[nr])*[A-Za-z0-9+/=]{4,})+)`)
 	pemEnd    = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY`)
 	pemBody   = regexp.MustCompile(`(?:[A-Za-z0-9+/]{60,76}\r?\n){3,}[A-Za-z0-9+/=]*`)
 	// userinfo is a URL's user and password. The password may hold a bare #
