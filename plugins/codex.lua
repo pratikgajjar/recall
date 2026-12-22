@@ -1,6 +1,7 @@
 -- codex.lua — index OpenAI Codex CLI sessions
--- (~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl). Pure transform; reproduces
--- the built-in Go adapter (see lua_test.go).
+-- (~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl, the .jsonl.zst Codex makes of
+-- them, and ~/.codex/archived_sessions). Pure transform; reproduces the
+-- built-in Go adapter (see lua_test.go).
 
 -- arg_summary_raw mirrors argSummary in transcript.go for codex, whose payload
 -- carries arguments as a JSON *string* rather than an object. lua_test.go

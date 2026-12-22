@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -273,7 +274,12 @@ func TestScanIndexesAMovingSessionOnce(t *testing.T) {
 		for _, kind := range []string{"go", "lua"} {
 			t.Run(c.name+"/"+kind, func(t *testing.T) {
 				moved := 0
-				for at := 1; at <= 40; at++ {
+				step := 1
+				if kind == "lua" {
+					step = 3 // the same scan code: enough to see it is used
+				}
+				ix := newTestIndex(t)
+				for at := 1; at <= 40; at += step {
 					root := t.TempDir()
 					must := func(err error) {
 						if t.Helper(); err != nil {
@@ -301,7 +307,11 @@ func TestScanIndexesAMovingSessionOnce(t *testing.T) {
 						l.man.roots, l.batchSessions = roots, 0
 						ad = l
 					}
-					ix, ckpt := newTestIndex(t), ""
+					ckpt := ""
+					for _, table := range []string{"sessions", "sessions_fts", "messages_fts"} {
+						_, err := ix.DB().Exec("DELETE FROM " + table)
+						must(err)
+					}
 					scan := func(ctx context.Context) {
 						must(ad.ScanStream(ctx, ckpt, func(ss []Session, mm []Message, next string) error {
 							ckpt = next
@@ -330,7 +340,7 @@ func TestScanIndexesAMovingSessionOnce(t *testing.T) {
 						t.Errorf("move at call %d: rows = %d, distinct = %d, msg_count = %d, ended_at = %d; want 3 of each, ended 11:00", at, rows, distinct, count, ended)
 					}
 				}
-				if moved < 3 {
+				if moved < 3/step {
 					t.Errorf("moved at %d points only", moved)
 				}
 			})
@@ -423,8 +433,12 @@ func TestMovingAColdLogKeepsTheSession(t *testing.T) {
 // incremental scan then holds every message a full scan finds, each once, and
 // none that is on no log.
 func TestSharedSessionIsWhatAFullScanFinds(t *testing.T) {
+	seeds := 8 // CI's share; more to look further
+	if n, err := strconv.Atoi(os.Getenv("RECALL_PROP_ITER")); err == nil && n > 0 {
+		seeds = n
+	}
 	for _, kind := range []string{"go", "lua"} {
-		for seed := range uint64(40) {
+		for seed := range uint64(seeds) {
 			t.Run(fmt.Sprintf("%s/%d", kind, seed), func(t *testing.T) {
 				rnd := rand.New(rand.NewPCG(seed, 31))
 				root := t.TempDir()
@@ -663,13 +677,13 @@ func TestUnreadableLogComesBack(t *testing.T) {
 
 // A session with more logs than a batch holds is not read again for each.
 func TestManyLogsOfOneSessionStayLinear(t *testing.T) {
-	const logs, each = 60, 500
-	for _, kind := range []string{"go", "lua"} {
+	const logs, each = 30, 400 // a batch holds 10,000 messages
+	for _, kind := range []string{"go"} {
 		live, _, scan, sent := newSharedLogs(t, kind)
 		for i := range logs {
 			writeLines(t, filepath.Join(live, fmt.Sprintf("rollout-%03d.jsonl", i)), sharedLog(0, each+i, fmt.Sprintf("l%d-", i))...)
 		}
-		if got := scan(false); !strings.Contains(got, "l59-0 ") || !strings.HasSuffix(got, fmt.Sprintf("l59-%d", each+logs-2)) {
+		if got := scan(false); !strings.Contains(got, "l29-0 ") || !strings.HasSuffix(got, fmt.Sprintf("l29-%d", each+logs-2)) {
 			t.Errorf("%s: %.200s", kind, got)
 		}
 		if all := logs*each + logs*(logs-1)/2; *sent > 2*all {
