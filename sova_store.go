@@ -5,8 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/pratikgajjar/recall/index"
-	"github.com/pratikgajjar/recall/mask"
 	"io"
 	"net"
 	"net/http"
@@ -15,6 +13,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/pratikgajjar/recall/index"
+	"github.com/pratikgajjar/recall/mask"
 )
 
 // Sova (github.com/pratikgajjar/sova) runs pi sessions whose entries it keeps
@@ -115,8 +116,8 @@ func (s *sovaStore) post(ctx context.Context, path string, body any, out any) er
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("sova %s: %d %s", path, resp.StatusCode, strings.TrimSpace(string(data)))
 	}
-	if err := JSONUnmarshal(data, out); err != nil {
-		return err
+	if JSONUnmarshal(data, out) != nil {
+		return errNotJSON
 	}
 	s.markSeen()
 	return nil
@@ -170,8 +171,8 @@ func (s *sovaStore) search(ctx context.Context, query string, opts SearchOpts) (
 	if resp.StatusCode != http.StatusOK {
 		return out, fmt.Errorf("sova /search: %d %s", resp.StatusCode, strings.TrimSpace(string(data)))
 	}
-	if err := JSONUnmarshal(data, &out); err != nil {
-		return out, err
+	if JSONUnmarshal(data, &out) != nil {
+		return out, errNotJSON
 	}
 	s.markSeen()
 	return out, nil
@@ -195,6 +196,21 @@ func (s *sovaStore) stored(ctx context.Context, session string) (bool, error) {
 	return err == nil && p.Stored, err
 }
 
+// errNotJSON stands in for the decoder's error, which quotes the reply cut to
+// a few bytes: mask cannot see a token there.
+var errNotJSON = errors.New("the reply is not the JSON recall expects")
+
+// storeAddr is what may be printed of the store's URL: its scheme and host.
+// The rest can hold a password, in more forms than mask knows. It is "" for a
+// URL no request can be sent to, whose errors quote it too.
+func storeAddr(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || strings.Contains(raw, "@") && u.User == nil {
+		return "" // an @ outside the user part: a password with a / or # in it
+	}
+	return u.Scheme + "://" + u.Host
+}
+
 // storeDown is a store that is expected and did not answer: what it keeps is
 // unknown, not absent.
 type storeDown struct {
@@ -203,6 +219,10 @@ type storeDown struct {
 }
 
 func (e *storeDown) Error() string {
+	at := storeAddr(e.url)
+	if at == "" {
+		return "RECALL_SOVA_URL (or SOVA_URL) is not a URL recall can use; a password in it needs its / @ : # ? percent-encoded"
+	}
 	// Without the request's URL and ports, which differ between requests: a
 	// second search (printOutsideFilter) then says the same note, once.
 	err := e.err
@@ -212,13 +232,12 @@ func (e *storeDown) Error() string {
 	if oe := (*net.OpError)(nil); errors.As(err, &oe) {
 		err = oe.Err
 	}
-	// The URL can hold a password, and an error body anything: masked, then
-	// kept to a line.
+	// An error body can hold anything: masked, then kept to a line.
 	why := strings.Join(strings.Fields(mask.Text(err.Error(), index.Masked)), " ")
 	if len(why) > 300 {
 		why = index.ClipUTF8(why, 300) + "…"
 	}
-	return fmt.Sprintf("Sova did not answer at %s (%s)", mask.Text(e.url, index.Masked), why)
+	return fmt.Sprintf("Sova did not answer at %s (%s)", at, why)
 }
 
 // noFile is a pi session with no file whose read from the store failed too.

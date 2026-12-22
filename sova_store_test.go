@@ -425,28 +425,47 @@ func TestShowMarksTheDefaultStoreSeen(t *testing.T) {
 	}
 }
 
-// What a store error prints is masked like the rest of find and show.
+// What a store error prints holds no credential: not the URL's, in any form,
+// nor one in the reply.
 func TestStoreErrorsAreMasked(t *testing.T) {
 	token := "ghp_" + strings.Repeat("aB3dE6", 6)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/json/") {
+			fmt.Fprintf(w, `{"x": ["%s"x]}`, token)
+			return
+		}
 		http.Error(w, "bad header "+token+"\n"+strings.Repeat("磁盘 ", 5000), 500)
 	}))
 	defer srv.Close()
 	pass := "hunter2" + "Xq9"
-	for _, u := range []string{srv.URL, "http://bob:" + pass + "@127.0.0.1:1"} {
-		t.Setenv("RECALL_SOVA_URL", u)
+	at := "@127.0.0.1:1"
+	for _, c := range []struct{ url, says string }{
+		{srv.URL, "500"},
+		{srv.URL + "/json", "not the JSON"},
+		{"http://bob:" + pass + at, "connection refused"},
+		{"http://bob:" + pass + "'zzK" + at, "connection refused"},
+		{"http://bob:86753" + at, "connection refused"},
+		{"http://" + pass + at, "connection refused"},
+		{"http://127.0.0.1:1/t/" + pass, "connection refused"},
+		{"http://bob:" + pass + "/zzK" + at, "not a URL"},
+		{"http://bob:" + pass + "#zzK" + at, "not a URL"},
+		{"http://" + pass + "/zzK" + at, "not a URL"},
+		{"bob:" + pass + at, "not a URL"},
+	} {
+		t.Setenv("RECALL_SOVA_URL", c.url)
 		ix := localIndex(t, "walrus in codex")
 		s := newSearcher(ix)
 		if _, err := s.Search("walrus", SearchOpts{Limit: 10}); err != nil || len(s.notes) != 1 {
-			t.Fatalf("notes = %v, %v", s.notes, err)
+			t.Fatalf("%s: notes = %v, %v", c.url, s.notes, err)
 		}
 		_, err := lookupSession(ix, "pi:"+storedID)
 		if err == nil {
 			t.Fatal("found it")
 		}
 		for _, got := range []string{s.notes[0], err.Error()} {
-			if strings.Contains(got, token) || strings.Contains(got, pass) || !strings.Contains(got, "<masked>") || len(got) > 900 || !utf8.ValidString(got) {
-				t.Errorf("%s: %q", u, got)
+			if strings.Contains(got, token[8:20]) || strings.Contains(got, token[len(token)-8:]) || strings.Contains(got, pass) || strings.Contains(got, "86753") ||
+				!strings.Contains(got, c.says) || len(got) > 900 || !utf8.ValidString(got) {
+				t.Errorf("%s: %q", c.url, got)
 			}
 		}
 	}
