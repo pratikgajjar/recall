@@ -69,9 +69,9 @@ Claude Code session) in a scratch home. The subshell keeps your own HOME and
 index untouched, and turns off the local session store request (see Limits):
 
 ```bash
-rm -rf /tmp/recall-demo
-curl -fsSL https://raw.githubusercontent.com/pratikgajjar/recall/v0.14.1/scripts/demo/corpus.py |
-  python3 - /tmp/recall-demo &&
+rm -rf /tmp/recall-demo /tmp/recall-corpus.py
+curl -fsSL -o /tmp/recall-corpus.py https://raw.githubusercontent.com/pratikgajjar/recall/v0.14.1/scripts/demo/corpus.py &&
+python3 /tmp/recall-corpus.py /tmp/recall-demo &&
 ( export HOME=/tmp/recall-demo RECALL_SOVA_URL=off; unset RECALL_INDEX SOVA_URL
   recall plugin install claude
   recall index
@@ -156,7 +156,7 @@ You can put a flag anywhere on the command line.
 | `--repo PATH` | Search one project and its subfolders. `.` is the Git repository of the current directory. |
 | `--in SESSION-ID` | Search one session. `.` is the current pi session. |
 | `--after WHEN`, `--since WHEN` | Messages said after WHEN (sessions active since then, with no query): `7d`, `YYYY-MM-DD` or epoch milliseconds. |
-| `--before WHEN` | Sessions that started before WHEN. |
+| `--before WHEN` | Messages said before WHEN. |
 | `--tag source:<id>` | One source, for example `source:pi` or `source:docs`. Tags written before v0.13.0 also still filter. |
 | `--context N` | Show N messages before and after each hit. |
 | `--limit N` | Show at most N hits. The default is 30. |
@@ -404,7 +404,7 @@ See [`plugins/`](plugins/) for examples and
 - **Read-only.** The source files stay the source of truth.
 - **No copies.** The index contains only text for search and session data.
   `show` reads the session again from its source.
-- **One binary.** One Go executable, about 13 MB, without CGO.
+- **One binary.** One Go executable, 12 to 16 MB, without CGO.
 - **One interface.** Each source implements the `Adapter` interface in
   `types.go`.
 
