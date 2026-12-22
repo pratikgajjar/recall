@@ -251,6 +251,84 @@ func Snippet(snippet, full, with string, cutStart bool) string {
 	return b.String()
 }
 
+// Cut returns s[from:to], a piece cut out of a longer text, with what the cut
+// leaves unrecognizable of a credential replaced by with: half a token, or a
+// value whose name stays behind. One the piece still shows whole stays as
+// written, for a later Text to find. cutStart is Snippet's.
+func Cut(s string, from, to int, with string, cutStart bool) string {
+	found, piece := spans(s), s[from:to]
+	if cutStart {
+		found = merge(append(found, headSpans(s)...))
+	}
+	if len(found) == 0 {
+		return piece
+	}
+	for i := range found {
+		found[i] = span{max(found[i].from-from, 0), min(found[i].to, to) - from}
+	}
+	found = slices.DeleteFunc(found, func(f span) bool { return f.from >= f.to })
+	own := spans(piece)
+	lost := outside(found, own)
+	// Hiding one can take what named another: its name, or the key id beside
+	// it. Hide that too, until Text would find all that is left.
+	for len(lost) > 0 {
+		lost = merge(append(lost, touching(own, lost)...))
+		out := replace(piece, lost, with)
+		var left, moved []span
+		at, shift := 0, 0
+		for _, o := range own {
+			for ; at < len(lost) && lost[at].to <= o.from; at++ {
+				shift += len(with) - (lost[at].to - lost[at].from)
+			}
+			if at == len(lost) || o.to <= lost[at].from {
+				left, moved = append(left, o), append(moved, span{o.from + shift, o.to + shift})
+			}
+		}
+		gone := outside(moved, spans(out))
+		if len(gone) == 0 {
+			return out
+		}
+		for i, o := range left {
+			if _, ok := slices.BinarySearchFunc(gone, moved[i].from, func(g span, at int) int { return cmp.Compare(g.from, at) }); ok {
+				lost = append(lost, o)
+			}
+		}
+		lost = merge(lost)
+	}
+	return piece
+}
+
+// outside is those of found that no one of in holds whole. Both are in order,
+// none overlapping, as merge leaves them.
+func outside(found, in []span) []span {
+	var out []span
+	at := 0
+	for _, f := range found {
+		for at < len(in) && in[at].to < f.to {
+			at++
+		}
+		if at == len(in) || in[at].from > f.from {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// touching is those of own that one of lost hides in part.
+func touching(own, lost []span) []span {
+	var out []span
+	at := 0
+	for _, o := range own {
+		for at < len(lost) && lost[at].to <= o.from {
+			at++
+		}
+		if at < len(lost) && lost[at].from < o.to {
+			out = append(out, o)
+		}
+	}
+	return out
+}
+
 // headSpans finds what a cut left at the start of s: the end of a word that
 // may be a token's, and of a private key's body.
 func headSpans(s string) []span {
@@ -270,6 +348,9 @@ func headSpans(s string) []span {
 	}
 	return out
 }
+
+// pemGap is a line break or space inside a key, as text or as JSON's escape.
+const pemGap = `(?:\s|\\[nr])`
 
 const (
 	// minSecret is the shortest value taken for a credential.
@@ -498,9 +579,13 @@ func edge(s string, i int) bool {
 var (
 	awsSecret = regexp.MustCompile(`[A-Za-z0-9/+]{40,}`)
 	pemWhole  = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(.*?)-----END [A-Z0-9 ]*PRIVATE KEY`)
-	pemOpen   = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----((?:(?:\s|\\[nr])*[A-Za-z0-9+/=]{4,})+)`)
-	pemEnd    = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY`)
-	pemBody   = regexp.MustCompile(`(?:[A-Za-z0-9+/]{60,76}\r?\n){3,}[A-Za-z0-9+/=]*`)
+	pemOpen   = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:` +
+		// Header lines, then the body on a new line, or after a space where a key's lines were joined.
+		`(?:` + pemGap + `*(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset|MessageID):(?:[^\r\n\\-]|-{1,4}[^\r\n\\-]|\\[^nr])*?-{0,4})+` + // up to a -----: the next key's
+		`(?:[ \t]*(?:[\r\n]|\\[nr])((?:` + pemGap + `*[A-Za-z0-9+/=]{4,})+)|[ \t]+([A-Za-z0-9+/=]{40,}(?:` + pemGap + `*[A-Za-z0-9+/=]{4,})*))|` +
+		`((?:` + pemGap + `*[A-Za-z0-9+/=]{4,})+))`)
+	pemEnd  = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY`)
+	pemBody = regexp.MustCompile(`(?:[A-Za-z0-9+/]{60,76}\r?\n){3,}[A-Za-z0-9+/=]*`)
 	// userinfo is a URL's user and password. The password may hold a bare #
 	// or ?, which a port does not: http://host:3000?email=a@b has none.
 	userinfo = regexp.MustCompile(`^://([^\s/:@"'<>|]*):([^\s/@"'<>|]+)@[^\s@]`)
@@ -729,8 +814,10 @@ func strong(s string, depth int) []span {
 	if strings.Contains(s, "PRIVATE KEY") {
 		for _, re := range []*regexp.Regexp{pemWhole, pemOpen} {
 			for _, m := range re.FindAllStringSubmatchIndex(s, -1) {
-				if len(strings.TrimSpace(s[m[2]:m[3]])) >= 16 {
-					add(m[2], m[3])
+				for g := 2; g < len(m); g += 2 { // the body, in the one group that matched
+					if m[g] >= 0 && len(strings.TrimSpace(s[m[g]:m[g+1]])) >= 16 {
+						add(m[g], m[g+1])
+					}
 				}
 			}
 		}
