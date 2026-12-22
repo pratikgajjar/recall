@@ -420,8 +420,9 @@ var numericUser = regexp.MustCompile(`[ =]\d+:$`) // docker run -u 1000:1000
 
 var flagName = regexp.MustCompile(`^-[\w-]{1,40}$`)
 
-// blank is what parts a flag from its value: a line may go on after a \.
-var blank = regexp.MustCompile(`^(?:[ \t=]|\\\r?\n)*`)
+// blank is what parts a flag from its value: a line may go on after a \,
+// and unescape writes its \r\n as two \n.
+var blank = regexp.MustCompile(`^(?:[ \t=]|\\[\r\n]?\n)*`)
 
 // userPassword is the password in the user:password at s[at:], a shell word:
 // quoted, or in part ("$USER":password, 'bob:'password).
@@ -558,10 +559,8 @@ var escape = regexp.MustCompile(`\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})`)
 
 func unescape(e string) string {
 	switch e[1] {
-	case 'n':
+	case 'n', 'r':
 		return "\n"
-	case 'r':
-		return "\r"
 	case 't', 'b', 'f':
 		return " "
 	case 'u':
@@ -795,13 +794,8 @@ func strong(s string, depth int) []span {
 	}
 	for _, name := range []string{" -u", "-user"} { // any flag that starts so: --userpwd=bob:…
 		each(s, name, func(i int) int {
-			if name == "-user" {
-				if s[i-min(i, 1)] != '-' || i > 1 && !strings.ContainsAny(s[i-2:i-1], " \t\n'\"`(") {
-					return 0 // -webkit-user-select: none
-				}
-				if i > 1 && strings.ContainsAny(s[i-2:i-1], "`(") && strings.HasPrefix(s[i+5:], "-") {
-					return 0 // style(--user-bg:#a1b2c3d4)
-				}
+			if name == "-user" && (s[i-min(i, 1)] != '-' || i > 1 && !strings.ContainsAny(s[i-2:i-1], " \t\n'\"`(")) {
+				return 0 // -webkit-user-select: none
 			}
 			i += strings.IndexByte(name, '-')
 			if f, ok := at(userPair, s[i:]); ok && random(s[i+f.from:i+f.to]) && !reference(s[i+f.from:i+f.to]) && !numericUser.MatchString(s[i:i+f.from]) {
