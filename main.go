@@ -586,6 +586,9 @@ func runIndex(args []string) error {
 				scanErr = emit(sessions, msgs, next)
 			}
 		}
+		if pa, ok := ad.(*PiAdapter); ok && pa.sawStored {
+			_ = ix.SetMeta(metaStoreKeeps, "1")
+		}
 		if scanErr != nil {
 			if ctx.Err() != nil {
 				fmt.Printf("\r\033[K")
@@ -593,9 +596,6 @@ func runIndex(args []string) error {
 			}
 			fmt.Printf("\r\033[K  %-7s error: %v\n", ad.ID(), scanErr)
 			continue
-		}
-		if pa, ok := ad.(*PiAdapter); ok && pa.sawStored {
-			_ = ix.SetMeta(metaStoreKeeps, "1")
 		}
 		grand += nSess
 		pruned := 0
@@ -786,6 +786,9 @@ func resolveSessionID(ix *Index, id string) (string, error) {
 	}
 	id = "pi:" + piID
 	if _, err := lookupSession(ix, id); err != nil {
+		if down := (*storeDown)(nil); errors.As(err, &down) {
+			return id, nil // it may be there: find searches the index and says so
+		}
 		return "", fmt.Errorf("current Pi session %s is not indexed — run `recall index` (or pass an explicit session ID): %w", id, err)
 	}
 	return id, nil

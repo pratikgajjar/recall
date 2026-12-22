@@ -179,7 +179,7 @@ func (a *PiAdapter) FetchSession(ctx context.Context, sourceID string) (Session,
 // OpenURL is how to resume the session: `sova open <id>` for one Sova keeps,
 // which pi resumes on the store, else its file.
 func (a *PiAdapter) OpenURL(sourceID string) string {
-	if a.Store.stored(context.Background(), sourceID) {
+	if ok, _ := a.Store.stored(context.Background(), sourceID); ok {
 		return "sova open " + sourceID
 	}
 	return a.find(sourceID)

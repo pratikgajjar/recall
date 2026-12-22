@@ -294,6 +294,31 @@ func TestFindNotesAStoreErrorOnceWithIn(t *testing.T) {
 	}
 }
 
+// A session only the store keeps, with the store down: --in . and show blame
+// the store, not the index, which recall index could not fix. With no store
+// expected, the advice to index stays.
+func TestSessionDotWithTheStoreDownNamesTheStore(t *testing.T) {
+	t.Setenv("SOVA_URL", "")
+	t.Setenv("PI_SESSION_ID", storedID)
+	t.Setenv("RECALL_SOVA_URL", "http://127.0.0.1:1")
+	ix := localIndex(t, "walrus in codex")
+	id, err := resolveSessionID(ix, ".")
+	if err != nil || id != "pi:"+storedID {
+		t.Fatalf("resolve . = %q, %v", id, err)
+	}
+	s := newSearcher(ix)
+	if _, err := s.Search("walrus", SearchOpts{SessionID: id, Limit: 10}); err != nil || len(s.notes) != 1 {
+		t.Fatalf("notes = %v, %v; want one", s.notes, err)
+	}
+	if _, err := lookupSession(ix, id); err == nil || !strings.Contains(err.Error(), "Sova did not answer at http://127.0.0.1:1") {
+		t.Fatalf("show: %v", err)
+	}
+	t.Setenv("RECALL_SOVA_URL", "off")
+	if _, err := resolveSessionID(ix, "."); err == nil || !strings.Contains(err.Error(), "recall index") {
+		t.Fatalf("no store: %v", err)
+	}
+}
+
 func TestNothingListens(t *testing.T) {
 	wrap := func(e error) error {
 		return &url.Error{Op: "Get", URL: "x", Err: &net.OpError{Op: "dial", Err: os.NewSyscallError("connect", e)}}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -156,14 +157,35 @@ func (s *sovaStore) page(ctx context.Context, session string, from, max int64) (
 	return out, err
 }
 
-// stored reports whether Sova keeps session; false when Sova does not answer.
-func (s *sovaStore) stored(ctx context.Context, session string) bool {
+// stored reports whether Sova keeps session, with an error when Sova does
+// not answer.
+func (s *sovaStore) stored(ctx context.Context, session string) (bool, error) {
 	if s == nil {
-		return false
+		return false, nil
 	}
 	// From past the end: whether it is stored, with no entries.
 	p, err := s.page(ctx, session, 1<<62, 1)
-	return err == nil && p.Stored
+	return err == nil && p.Stored, err
+}
+
+// storeDown is a store that is expected and did not answer: what it keeps is
+// unknown, not absent.
+type storeDown struct {
+	url string
+	err error
+}
+
+func (e *storeDown) Error() string {
+	// Without the request's URL and ports, which differ between requests: a
+	// second search (printOutsideFilter) then says the same note, once.
+	err := e.err
+	if ue := (*url.Error)(nil); errors.As(err, &ue) {
+		err = ue.Err
+	}
+	if oe := (*net.OpError)(nil); errors.As(err, &oe) {
+		err = oe.Err
+	}
+	return fmt.Sprintf("Sova did not answer at %s (%v)", e.url, err)
 }
 
 // storeReader reads a stored session's entries as JSONL lines, a page at a

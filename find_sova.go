@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -77,16 +76,10 @@ func (s *searcher) Search(query string, opts SearchOpts) ([]Hit, error) {
 		return local, nil
 	}
 	res, err := s.sova.search(context.Background(), query, opts)
-	if err != nil && !s.storeExpected() && nothingListens(err) {
-		return local, nil // no store at the default URL: the usual case
-	}
 	if err != nil {
-		// Without the request's URL, which holds the query: a second search
-		// (printOutsideFilter) then says the same note, once.
-		if ue := (*url.Error)(nil); errors.As(err, &ue) {
-			err = ue.Err
+		if down := s.down(err); down != nil {
+			s.note("// pi sessions Sova keeps were not searched: %v; RECALL_SOVA_URL=off stops asking", down)
 		}
-		s.note("// pi sessions Sova keeps were not searched: Sova did not answer at %s (%v); RECALL_SOVA_URL=off stops asking", s.sova.URL, err)
 		return local, nil
 	}
 	s.markSeen()
@@ -152,8 +145,13 @@ func lookupSession(ix *Index, id string) (*Session, error) {
 		sid, ok = id, true
 	}
 	if ok {
-		if st := newSovaStore(); st.stored(context.Background(), sid) {
+		s := newSearcher(ix)
+		kept, sErr := s.sova.stored(context.Background(), sid)
+		if kept {
 			return &Session{Source: "pi", SourceID: sid}, nil
+		}
+		if down := s.down(sErr); down != nil {
+			return nil, fmt.Errorf("session %s is not in recall's index, and may be one Sova keeps: %w", id, down)
 		}
 	}
 	return nil, err
@@ -222,6 +220,16 @@ func (s *searcher) storeExpected() bool {
 	}
 	_, err := os.Stat(s.seen)
 	return err == nil
+}
+
+// down is a failed request to the store as one worth telling the user, or nil
+// when nothing listens at the default URL and no store is expected there: the
+// usual case.
+func (s *searcher) down(err error) error {
+	if err == nil || nothingListens(err) && !s.storeExpected() {
+		return nil
+	}
+	return &storeDown{url: s.sova.URL, err: err}
 }
 
 // markSeen records that the store at the default URL answered. Best effort:
