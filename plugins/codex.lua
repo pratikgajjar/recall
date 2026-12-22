@@ -33,7 +33,7 @@ end
 return {
   id = "codex",
   kind = "line",
-  roots = { "~/.codex/sessions" },
+  roots = { "~/.codex/sessions", "~/.codex/archived_sessions" },
   glob = "rollout-*.jsonl",
   resume = "codex resume {id}",
 

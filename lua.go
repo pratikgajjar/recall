@@ -148,7 +148,12 @@ func (a *luaAdapter) walkFiles(ctx context.Context, fn func(path string, d fs.Di
 				}
 				return nil
 			}
-			ok, _ := filepath.Match(a.man.glob, d.Name())
+			name := d.Name()
+			if a.man.kind == "line" && zstLog(name) {
+				// A line log compressed in place (<name>.zst) reads the same.
+				name = strings.TrimSuffix(name, ".zst")
+			}
+			ok, _ := filepath.Match(a.man.glob, name)
 			if !ok {
 				return nil
 			}
@@ -237,7 +242,8 @@ func (a *luaAdapter) streamWholeFile(L *lua.LState, mod *lua.LTable, path string
 // streamLineFile parses a JSONL file line-by-line via the plugin's line()
 // transform, resuming from the last byte offset when the file only grew.
 func (a *luaAdapter) streamLineFile(L *lua.LState, mod *lua.LTable, path string, size, mtime int64, prevSt fileState, hadPrev bool, nextMap map[string]fileState, be *batchEmitter) error {
-	if hadPrev && prevSt.SID != "" && size > prevSt.Size && prevSt.Offset <= size {
+	// A .zst log has no file offset to resume at (openLog): read it whole.
+	if hadPrev && !zstLog(path) && prevSt.SID != "" && size > prevSt.Size && prevSt.Offset <= size {
 		p, err := a.callLine(L, mod, path, prevSt.Offset, prevSt.Idx, prevSt.SID, mtime/1e6, true)
 		if err == nil {
 			nextMap[path] = fileState{Size: size, MTime: mtime, Offset: p.endOffset, Idx: p.nextIdx, SID: prevSt.SID}
@@ -252,12 +258,20 @@ func (a *luaAdapter) streamLineFile(L *lua.LState, mod *lua.LTable, path string,
 	}
 
 	p, err := a.callLine(L, mod, path, 0, 0, "", mtime/1e6, true)
+	if err != nil && zstLog(path) && p.sessID != "" && len(p.msgs) > 0 {
+		// A .zst cut short: index what decoded, save no state (see codex.go).
+		return be.add(p.session(a.man.id, p.sessID), p.msgs)
+	}
 	if err != nil || p.sessID == "" || len(p.msgs) == 0 {
 		// Nothing indexed: no SID, so growth re-reads in full (see pi.go).
 		nextMap[path] = fileState{Size: size, MTime: mtime}
 		return nil
 	}
-	nextMap[path] = fileState{Size: size, MTime: mtime, Offset: p.endOffset, Idx: p.nextIdx, SID: p.sessID}
+	off := p.endOffset
+	if zstLog(path) {
+		off = 0
+	}
+	nextMap[path] = fileState{Size: size, MTime: mtime, Offset: off, Idx: p.nextIdx, SID: p.sessID}
 	return be.add(p.session(a.man.id, p.sessID), p.msgs)
 }
 
@@ -437,16 +451,11 @@ func (a *luaAdapter) callLine(L *lua.LState, mod *lua.LTable, path string, start
 	if !ok {
 		return res, fmt.Errorf("plugin %s: no line() function", a.man.id)
 	}
-	fh, err := os.Open(path)
+	fh, done, err := openLog(path, startOffset)
 	if err != nil {
 		return res, err
 	}
-	defer fh.Close()
-	if startOffset > 0 {
-		if _, err := fh.Seek(startOffset, 0); err != nil {
-			return res, err
-		}
-	}
+	defer done()
 
 	state := L.NewTable()
 	state.RawSetString("path", lua.LString(path))
@@ -1019,7 +1028,7 @@ func runPluginInstall(args []string) error {
 // plugin goes. Claude Code and Cursor are plugins (recall plugin install
 // claude|cursor|cursor-agent); their Go adapters remain as the reference
 // those plugins' parity tests check.
-var builtinSources = map[string]bool{"codex": true, "codex-archived": true, "pi": true}
+var builtinSources = map[string]bool{"codex": true, "pi": true}
 
 // runPluginRemove uninstalls a plugin and forgets what it indexed: with the
 // plugin gone no scan proves its documents gone, so prune never would. It

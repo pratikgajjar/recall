@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/klauspost/compress/zstd"
 	"github.com/pratikgajjar/recall/index"
 	"github.com/pratikgajjar/recall/mask"
 )
@@ -36,24 +35,38 @@ func codexLogName(name string) (compressed, ok bool) {
 
 type CodexAdapter struct {
 	Root string
-	// SourceID names this root in the index. Codex keeps live sessions under
-	// ~/.codex/sessions and pruned ones under ~/.codex/archived_sessions; both
-	// use the same rollout format, so one parser serves both under two source
-	// ids. Empty means "codex".
-	SourceID string
+	// More holds other directories of rollouts: ~/.codex/archived_sessions,
+	// where `codex` moves a session it archives. One source over both keeps
+	// a moved session at its codex:<id> key instead of indexing it twice.
+	More []string
 	// batchSessions caps sessions per ingest batch (0 = default). Test-only.
 	batchSessions int
 }
 
-func (a *CodexAdapter) source() string {
-	if a.SourceID != "" {
-		return a.SourceID
-	}
-	return "codex"
-}
+func (a *CodexAdapter) ID() string { return "codex" }
 
-func (a *CodexAdapter) ID() string      { return a.source() }
-func (a *CodexAdapter) Available() bool { _, err := os.Stat(a.Root); return err == nil }
+func (a *CodexAdapter) roots() []string { return append([]string{a.Root}, a.More...) }
+
+// walk visits every file under the roots; fn returning io.EOF ends the walk.
+func (a *CodexAdapter) walk(fn fs.WalkDirFunc) error {
+	for _, root := range a.roots() {
+		if err := filepath.WalkDir(root, fn); err != nil {
+			if err == io.EOF {
+				return nil
+			}
+			return err
+		}
+	}
+	return nil
+}
+func (a *CodexAdapter) Available() bool {
+	for _, r := range a.roots() {
+		if _, err := os.Stat(r); err == nil {
+			return true
+		}
+	}
+	return false
+}
 
 func (a *CodexAdapter) Scan(ctx context.Context, prev string) ([]Session, []Message, string, error) {
 	return collectScan(ctx, a, prev)
@@ -64,7 +77,7 @@ func (a *CodexAdapter) ScanStream(ctx context.Context, prev string, emit EmitFun
 	nextMap := map[string]fileState{}
 	be := newBatchEmitter(emit, func() string { return encodeFileCkpt(nextMap) }, a.batchSessions)
 
-	err := filepath.WalkDir(a.Root, func(path string, d fs.DirEntry, err error) error {
+	err := a.walk(func(path string, d fs.DirEntry, err error) error {
 		if cErr := ctx.Err(); cErr != nil {
 			return cErr
 		}
@@ -97,7 +110,6 @@ func (a *CodexAdapter) ScanStream(ctx context.Context, prev string, emit EmitFun
 					return nil // grew by non-message lines; nothing new to index
 				}
 				s := p.session(prevSt.SID)
-				s.Source = a.source()
 				s.Append = true
 				s.StartedAt, s.Project, s.Title = 0, "", ""
 				return be.add(s, p.msgs)
@@ -105,6 +117,12 @@ func (a *CodexAdapter) ScanStream(ctx context.Context, prev string, emit EmitFun
 		}
 
 		p, e := a.parse(ctx, path, 0, 0, "", true)
+		if e != nil && compressed && p.sessID != "" && len(p.msgs) > 0 {
+			// A .zst cut short (still being written, or damaged): index what
+			// decoded, so prune keeps the session, and save no state, so the
+			// next scan reads it again.
+			return be.add(p.session(p.sessID), p.msgs)
+		}
 		if e != nil || p.sessID == "" || len(p.msgs) == 0 {
 			// Nothing indexed: no SID, so growth re-reads in full (see pi.go).
 			nextMap[path] = fileState{Size: size, MTime: mtime}
@@ -115,9 +133,7 @@ func (a *CodexAdapter) ScanStream(ctx context.Context, prev string, emit EmitFun
 			endOffset = 0 // see above: a stream offset is not a file offset
 		}
 		nextMap[path] = fileState{Size: size, MTime: mtime, Offset: endOffset, Idx: p.nextIdx, SID: p.sessID}
-		sess := p.session(p.sessID)
-		sess.Source = a.source()
-		return be.add(sess, p.msgs)
+		return be.add(p.session(p.sessID), p.msgs)
 	})
 	if err != nil {
 		return err
@@ -128,7 +144,7 @@ func (a *CodexAdapter) ScanStream(ctx context.Context, prev string, emit EmitFun
 func (a *CodexAdapter) Fetch(ctx context.Context, sourceID string) ([]Message, error) {
 	suffix := sourceID + ".jsonl"
 	var found string
-	_ = filepath.WalkDir(a.Root, func(path string, d fs.DirEntry, err error) error {
+	_ = a.walk(func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return nil
 		}
@@ -161,7 +177,7 @@ type codexParse struct {
 
 func (p codexParse) session(sourceID string) Session {
 	s := p.usage
-	s.Source, s.SourceID = "", sourceID
+	s.Source, s.SourceID = "codex", sourceID
 	s.Project, s.Title = p.project, index.TitleFromPrompt(p.firstUser)
 	s.StartedAt, s.EndedAt = p.startedAt, p.endedAt
 	s.MsgCount = len(p.msgs)
@@ -170,25 +186,11 @@ func (p codexParse) session(sourceID string) Session {
 
 func (a *CodexAdapter) parse(ctx context.Context, path string, startOffset int64, startIdx int, knownSID string, truncate bool) (codexParse, error) {
 	res := codexParse{sessID: knownSID, nextIdx: startIdx}
-	fh, err := os.Open(path)
+	src, done, err := openLog(path, startOffset)
 	if err != nil {
 		return res, err
 	}
-	defer fh.Close()
-
-	var src io.Reader = fh
-	if strings.HasSuffix(path, ".zst") {
-		zr, zerr := zstd.NewReader(fh)
-		if zerr != nil {
-			return res, zerr
-		}
-		defer zr.Close()
-		src = zr
-	} else if startOffset > 0 {
-		if _, err := fh.Seek(startOffset, io.SeekStart); err != nil {
-			return res, err
-		}
-	}
+	defer done()
 	idx := startIdx
 	callNames := map[string]string{} // call_id -> tool name, for attributing outputs
 	consumed, err := scanLines(ctx, src, func(line []byte) error {
