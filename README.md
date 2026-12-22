@@ -211,20 +211,21 @@ of it.
 ### Tokens and cost
 
 `recall stats` shows sessions, messages, tokens and cost by source, project
-and model. This sample leaves out the total and the `… N more` lines.
+and model. In this sample the figures and names are made up, and the total and
+the `… N more` lines are left out.
 
 ```
 $ recall stats --projects 2 --models 3
-SOURCE  SESSIONS  MESSAGES  TOKENS  COST        PROJECT
-pi      686       313807    31.3B   $17190.19   (all)
-        20        69379     5.7B    $2701.57      ~/code/ledger
-        187       68149     6.7B    $2273.09      ~/code/api-server
-codex   1088      37493     771.4M  -           (all)
+SOURCE  SESSIONS  MESSAGES  TOKENS  COST    PROJECT
+pi      100       2000      10.0M   $10.00  (all)
+        20        500       3.0M    $3.00     ~/code/shop-api
+        10        400       2.0M    $2.00     ~/code/web
+codex   50        1000      5.0M    -       (all)
 
-MODEL                SOURCE  SESSIONS  TOKENS  CACHED  COST
-claude-opus-4-8      pi      192       8.2B    96%     $6687.34
-claude-opus-4-7      pi      122       7.2B    96%     $2732.05
-gpt-5.6-sol          codex   18        415.5M  93%     -
+MODEL          SOURCE  SESSIONS  TOKENS  CACHED  COST
+example-large  pi      60        6.0M    50%     $8.00
+example-small  pi      40        4.0M    50%     $2.00
+example-code   codex   50        5.0M    50%     -
 ```
 
 recall does not have a price list. It shows only the values that each tool

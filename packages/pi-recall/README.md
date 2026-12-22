@@ -76,7 +76,7 @@ Use the outline only for a session that you know nothing about. These
 - `--range FROM:TO` is a Python slice: `:100` is the first 100 messages,
   `-50:` is the last 50, `305:315` is a window.
 - `--outline` shows one line for each turn. A run of tool calls is one line,
-  for example `[12-38] tool ×27 (4.2k chars: bash×19, read×8)`. A long session
+  for example `[11-20] tool ×10 (1.0k chars: bash×6, read×4)`. A long session
   shows only the user turns.
 - `--role user,assistant` removes tool output. In long agent sessions, tool
   messages are often half of all messages or more.

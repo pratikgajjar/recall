@@ -164,13 +164,13 @@ func TestCodexReasoningSummaryStillArray(t *testing.T) {
 	}
 }
 
-// CSV export must carry raw numbers (no 8.2B / $ / ~) so a spreadsheet can do
+// CSV export must carry raw numbers (no 1.0B / $ / ~) so a spreadsheet can do
 // arithmetic, and must keep the estimated flag as data.
 func TestExportStatsCSV(t *testing.T) {
 	dir := t.TempDir() + "/out-"
 	err := exportStatsCSV(dir,
 		[]StatRow{{Source: "pi", Project: "/work/a", Sessions: 2, Messages: 9,
-			Tokens: 8200000000, CacheRead: 7900000000, CostUSD: 6687.34}},
+			Tokens: 1000000000, CacheRead: 500000000, CostUSD: 1000.25}},
 		[]ModelRow{{Model: "opus", Source: "pi", Sessions: 2,
 			Tokens: 1234, CostUSD: 0.5, Estimated: true}},
 	)
@@ -178,7 +178,7 @@ func TestExportStatsCSV(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct{ file, want string }{
-		{"projects.csv", "pi,/work/a,2,9,8200000000,7900000000,6687.34,false"},
+		{"projects.csv", "pi,/work/a,2,9,1000000000,500000000,1000.25,false"},
 		{"models.csv", "opus,pi,2,1234,0,0.5,true"},
 	} {
 		b, err := os.ReadFile(dir + tc.file)
@@ -190,7 +190,7 @@ func TestExportStatsCSV(t *testing.T) {
 			t.Errorf("%s missing %q, got:\n%s", tc.file, tc.want, got)
 		}
 		// A comma-joined cursor model name must stay one field.
-		if strings.Contains(got, "8.2B") || strings.Contains(got, "$") {
+		if strings.Contains(got, "1.0B") || strings.Contains(got, "$") {
 			t.Errorf("%s has formatted numbers: %s", tc.file, got)
 		}
 	}
