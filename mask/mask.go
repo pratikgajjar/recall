@@ -69,9 +69,10 @@ func JSON(raw []byte, with string) []byte {
 	at, name := 0, ""
 	// in holds the open brackets: an array's elements all go by its name, and
 	// {"name": "DB_PASSWORD", "value": …} names one field in another.
+	// An argument after a flag, ["-u", "bob:…"], reads as on a command line.
 	type bracket struct {
-		array       bool
-		name, label string
+		array             bool
+		name, label, flag string
 	}
 	in := []bracket{{}}
 	for i := 0; i < len(raw); {
@@ -132,6 +133,11 @@ func JSON(raw []byte, with string) []byte {
 				masked = Value(top.label, s, with)
 			default:
 				masked = Value(name, s, with)
+				if top.flag != "" && masked == s {
+					if line, ok := strings.CutPrefix(Text(top.flag+s, with), top.flag); ok {
+						masked = line
+					}
+				}
 			}
 			if masked != s {
 				var enc bytes.Buffer // < and > stay: with may hold them
@@ -141,6 +147,9 @@ func JSON(raw []byte, with string) []byte {
 				out = append(append(out, raw[at:i]...), bytes.TrimSuffix(enc.Bytes(), []byte("\n"))...)
 				at = end
 			}
+		}
+		if top.flag = ""; top.array && strings.HasPrefix(s, "-") && len(s) < 40 {
+			top.flag = s + " "
 		}
 		if isKey {
 			name = s
@@ -340,6 +349,100 @@ func at(re *regexp.Regexp, s string) (span, bool) {
 	return f, true
 }
 
+// curlFlag says the u at s[i] belongs to a flag that takes user:password (-u,
+// -U, --user, --proxy-user, and curl's -sSu), and where its value starts.
+func curlFlag(s string, i int) (int, bool) {
+	opens := func(at int) bool { return at == 0 || strings.IndexByte(" \t\r\n\"'`([{;,|&", s[at-1]) >= 0 }
+	ends := func(at int) bool { return at < len(s) && strings.IndexByte(" \t=\"'", s[at]) >= 0 }
+	if strings.HasPrefix(s[i:], "user") && ends(i+4) {
+		for _, dash := range []string{"--", "--proxy-"} {
+			if strings.HasSuffix(s[:i], dash) && opens(i-len(dash)) {
+				return i + 4, true
+			}
+		}
+		return 0, false
+	}
+	at := i
+	for at > 0 && i-at < 8 && isWord(rune(s[at-1])) {
+		at--
+	}
+	if at == 0 || s[at-1] != '-' || !opens(at-1) {
+		return 0, false
+	}
+	if at == i { // -ubob:password too, after a space
+		return i + 1, ends(i+1) || i > 1 && s[i-2] == ' '
+	}
+	line := s[max(0, at-500):at]
+	line = line[strings.LastIndexByte(line, '\n')+1:]
+	return i + 1, ends(i+1) && strings.Contains(line, "curl ")
+}
+
+// curlPassword is the password in the user:password at s[at:], quoted, half
+// quoted ("$USER":password) or the next item of a list ("-u", "bob:password").
+func curlPassword(s string, at int) (from, to int) {
+	const quotes = "\"'"
+	skip := func(set string) {
+		for at < len(s) && strings.IndexByte(set, s[at]) >= 0 {
+			at++
+		}
+	}
+	quote := func() (q byte) {
+		if at < len(s) && strings.IndexByte(quotes, s[at]) >= 0 {
+			q = s[at]
+			at++
+		}
+		return q
+	}
+	skip(" \t=")
+	q := quote()
+	if q != 0 {
+		open := at
+		if skip(" \t"); at < len(s) && s[at] == ',' {
+			at++
+			skip(" \t\r\n")
+			q = quote()
+		} else {
+			at = open
+		}
+	}
+	user, spaced := at, false
+	for ; ; at++ {
+		if at >= len(s) || at-user > 200 || s[at] == '\n' {
+			return 0, 0
+		}
+		if s[at] == ':' {
+			break
+		}
+		if s[at] == ' ' || s[at] == '\t' {
+			if spaced = true; q == 0 {
+				return 0, 0
+			}
+		}
+		if strings.IndexByte(quotes, s[at]) >= 0 {
+			if s[at] != q || at+1 >= len(s) || s[at+1] != ':' {
+				return 0, 0
+			}
+			q, spaced = 0, false
+		}
+	}
+	name := s[user:at]
+	if strings.HasPrefix(name, "+%") || name != "" && strings.Trim(name, "0123456789") == "" {
+		return 0, 0 // date -u +%H:%M, docker run -u 1000:1000
+	}
+	at++
+	if q == 0 {
+		quote()
+	}
+	n := strings.IndexAny(s[at:], " \t\r\n"+quotes)
+	if n < 0 {
+		n = len(s) - at
+	}
+	if spaced && (at+n >= len(s) || s[at+n] != q) {
+		return 0, 0 // a sentence
+	}
+	return at, at + n
+}
+
 func tokenByte(c byte) bool { return isWord(rune(c)) || strings.IndexByte("_-.+/=%", c) >= 0 }
 
 // edge says a word can start at i: also after an escape (\n) or a percent code.
@@ -360,7 +463,6 @@ var (
 	// or ?, which a port does not: http://host:3000?email=a@b has none.
 	userinfo = regexp.MustCompile(`^://([^\s/:@"'<>|]*):([^\s/@"'<>|]+)@[^\s@]`)
 	scheme   = regexp.MustCompile(`^(?i:asic|earer)(?:\s|\\?["'\x60]|\+|%20|:)+([\w.~+/%=-]+(?:\r?\n[ \t]*[A-Za-z0-9+/=]+)*)`)
-	curlUser = regexp.MustCompile(`^(?:-u|-user)[ =]*["']?[^\s:"'+][^\s:"']*:([^\s"']+)`)
 	flag     = regexp.MustCompile(`^--([A-Za-z][\w-]*)[ \t]+["']?([^\s"']+)`)
 	words    = regexp.MustCompile(`\w{6,}`)
 	port     = regexp.MustCompile(`^\d{1,5}(?:[?#]|$)`)
@@ -647,14 +749,14 @@ func strong(s string, depth int) []span {
 			return 0
 		})
 	}
-	for _, name := range []string{" -u", "-user"} {
-		each(s, name, func(i int) int {
-			if name == "-user" && (s[i-min(i, 1)] != '-' || i > 1 && !strings.ContainsAny(s[i-2:i-1], " \t\n'\"`(")) {
-				return 0 // -webkit-user-select: none
+	for _, lit := range []string{"u", "U"} {
+		each(s, lit, func(i int) int {
+			at, ok := curlFlag(s, i)
+			if !ok {
+				return 0
 			}
-			i += strings.IndexByte(name, '-')
-			if f, ok := at(curlUser, s[i:]); ok && random(s[i+f.from:i+f.to]) && !reference(s[i+f.from:i+f.to]) && !numericUser.MatchString(s[i:i+f.from]) {
-				return add(i+f.from, i+f.to)
+			if from, to := curlPassword(s, at); to > from && random(s[from:to]) && !reference(s[from:to]) {
+				return add(from, to)
 			}
 			return 0
 		})
@@ -1185,9 +1287,8 @@ var (
 	kebab = regexp.MustCompile(`^[a-z]+\d{0,2}(?:-[a-z]+\d{0,2})+$`)
 	uuid  = regexp.MustCompile(`(?i)^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
 	// measure is a result, not a password: ≥95%, 12/15, 10:30:05.
-	measure     = regexp.MustCompile(`^(?:\d*\.\d+|[\d.]+:[\d:]+|[≥≤<>~±+]*\d[\d.,]*%|[≥≤~±]+\d[\d.,]*|\d+/\d+|\d+(?::\d+)+)$`)
-	numericUser = regexp.MustCompile(`[ =]\d+:$`)
-	variable    = regexp.MustCompile(`^(?:[A-Z][A-Z0-9_]*|[a-z_]+\d{0,3}[a-z_]*|[A-Za-z_]+\d{0,2})$`)
+	measure  = regexp.MustCompile(`^(?:\d*\.\d+|[\d.]+:[\d:]+|[≥≤<>~±+]*\d[\d.,]*%|[≥≤~±]+\d[\d.,]*|\d+/\d+|\d+(?::\d+)+)$`)
+	variable = regexp.MustCompile(`^(?:[A-Z][A-Z0-9_]*|[a-z_]+\d{0,3}[a-z_]*|[A-Za-z_]+\d{0,2})$`)
 )
 
 const ident, member = `[A-Za-z_$][\w$]*`, `(?:!?\.|::|->|\?\.)`

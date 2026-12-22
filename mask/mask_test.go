@@ -179,6 +179,21 @@ func TestEncodedAndSplit(t *testing.T) {
 		"curl user plus":        {"`curl -u bob+ci@mem0.ai:" + pw + "`", pw},
 		"curl user percent":     {"curl -u bob%40x.io:" + pw + " https://x", pw},
 		"curl user variable":    {"curl -u $USER:" + pw + " https://x", pw},
+		"curl user phone":       {"curl -u +bob:" + pw + " x", pw},
+		"curl user phone 2":     {"curl -u '+15551234567:" + pw + "' x", pw},
+		"curl user empty":       {"curl -u :" + pw + " x", pw},
+		"curl user half quoted": {`curl -u "$USER":` + pw + " x", pw},
+		"curl user both quoted": {`curl -u "$USER":"` + pw + `" x`, pw},
+		"curl user spaced":      {`curl -u "Bob Smith:` + pw + `" x`, pw},
+		"curl user short flags": {"curl -sSu bob:" + pw + " x", pw},
+		"curl user tab":         {"curl\t-u\tbob:" + pw + "\tx", pw},
+		"curl user first":       {"-u bob:" + pw, pw},
+		"curl user code":        {"`-u bob:" + pw + "`, (-u bob:" + pw + ")", pw},
+		"curl user list":        {`["curl", "-u", "bob:` + pw + `"]`, pw},
+		"curl long user list":   {`["--user","bob:` + pw + `"]`, pw},
+		"curl long user opened": {"[--user bob:" + pw + "], {--user bob:" + pw + "}, x;--user bob:" + pw, pw},
+		"curl proxy user":       {"curl --proxy-user bob:" + pw + " x", pw},
+		"curl proxy user short": {"curl -U bob:" + pw + " x", pw},
 		"curl user quoted":      {"(--user bob:" + pw + ")", pw},
 		"curl user":             {"curl -u me:" + pw + " https://x", pw},
 		"password bracket":      {"password: Abc9(x7Kq2", "Abc9(x7Kq2"},
@@ -340,6 +355,9 @@ func TestStays(t *testing.T) {
 		"key: value2024, the key: 12345678, monkey: business99x",
 		"~/ambitious/mem-zero/mirror/control-plane-go/internal/fleet/config/config.go:595",
 		"-----BEGIN PRIVATE KEY----- is how a key starts",
+		"@container style(--user-bg:#a1b2c3d4) {}", ":root{ --user-bg:#a1b2c3d4 }", "`--user-data-dir=/tmp/a1:b2c3d4e5`",
+		`docker run --user "1000:1000abcd12" x`, `docker run -u "$(id -u)":"$(id -g)" x`, `git commit -u "fix the bug: abc12345 is gone"`,
+		"menu bob:abc12345x, tar -xu bob:abc12345x, -webkit-user-select:abc12345x",
 		"docker run -u $(id -u):$(id -g) x; date -u +%Y%m%d-%H:%M:%S2",
 		"a{-webkit-user-select:none;-moz-user-select:a1b2c3d4e5}",
 		"-----BEGIN PUBLIC KEY-----\n" + made(44, b64, 64) + "\n-----END PUBLIC KEY-----",
@@ -381,6 +399,10 @@ func TestJSON(t *testing.T) {
 	}
 	if !strings.Contains(string(got), `"n":12345678901234567`) || !strings.Contains(string(got), made(41, hexa, 40)) {
 		t.Fatalf("changed what is no secret: %s", got)
+	}
+	args := `{"args":["-sS","-u","bob:` + pw + `","--password","` + pw + `","-n","bob:abc12345x"]}`
+	if got, want := string(JSON([]byte(args), "<masked>")), strings.ReplaceAll(args, pw, "<masked>"); got != want {
+		t.Errorf("%s, want %s", got, want)
 	}
 	plain := []byte(`{ "a" : "x\u003cy", "n":1.0 }` + "\n" + `{"b":"\"q\\"}`)
 	if got := JSON(plain, "<masked>"); string(got) != string(plain) {
