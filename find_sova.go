@@ -6,6 +6,9 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/pratikgajjar/recall/index"
+	"github.com/pratikgajjar/recall/mask"
 )
 
 // searcher answers find over two indexes: the local one (Codex, memory,
@@ -74,6 +77,10 @@ func (s *searcher) Search(query string, opts SearchOpts) ([]Hit, error) {
 	}
 	if b := res.Building; b != nil {
 		s.note("// Sova's session index is being built (%d of %d sessions read): older pi sessions may be missing", b.Read, b.Sessions)
+	}
+	for i := range res.Hits { // a server on an older index package masks nothing
+		h := &res.Hits[i]
+		h.Title, h.Snippet = mask.Text(h.Title, index.Masked), mask.Text(h.Snippet, index.Masked)
 	}
 	return mergeHits(local, res.Hits, query, opts), nil
 }

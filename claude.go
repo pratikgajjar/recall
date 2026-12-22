@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/pratikgajjar/recall/index"
+	"github.com/pratikgajjar/recall/mask"
 )
 
 type ClaudeAdapter struct {
@@ -371,7 +372,7 @@ func (m ClaudeMessage) TextWithCalls(callNames map[string]string) string {
 			if p.Content == "" {
 				continue
 			}
-			t := p.Content
+			t := mask.Text(p.Content, index.Masked) // before a cut hides what it is
 			if len(t) > 400 {
 				t = index.ClipUTF8(t, 400)
 			}

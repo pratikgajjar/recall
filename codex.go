@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/pratikgajjar/recall/index"
+	"github.com/pratikgajjar/recall/mask"
 )
 
 type CodexAdapter struct {
@@ -312,13 +313,13 @@ func (p CodexPayload) flatten(callNames map[string]string) (role, text string) {
 		if a := index.ArgSummary(json.RawMessage(p.Arguments)); a != "" {
 			return "tool:" + p.Name, a
 		}
-		args := p.Arguments
+		args := mask.Text(p.Arguments, index.Masked) // before a cut hides what it is
 		if len(args) > 400 {
 			args = index.ClipUTF8(args, 400)
 		}
 		return "tool:" + p.Name, args
 	case "function_call_output":
-		s := p.Output.Content
+		s := mask.Text(p.Output.Content, index.Masked)
 		if len(s) > 400 {
 			s = index.ClipUTF8(s, 400)
 		}

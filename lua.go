@@ -15,6 +15,7 @@ import (
 
 	"github.com/bytedance/sonic"
 	"github.com/pratikgajjar/recall/index"
+	"github.com/pratikgajjar/recall/mask"
 	lua "github.com/yuin/gopher-lua"
 )
 
@@ -705,12 +706,13 @@ func luaTime(L *lua.LState) int {
 	return 1
 }
 
-// recall.truncate(s, n) -> s capped to n bytes, never mid-character.
+// recall.truncate(s, n) -> s capped to n bytes, never mid-character. A
+// credential is masked first: a cut one no longer looks like one.
 func luaTruncate(L *lua.LState) int {
 	s := L.CheckString(1)
 	n := L.CheckInt(2)
-	if n >= 0 {
-		s = index.ClipUTF8(s, n)
+	if n >= 0 && len(s) > n {
+		s = index.ClipUTF8(mask.Text(s, index.Masked), n)
 	}
 	L.Push(lua.LString(s))
 	return 1
@@ -1118,7 +1120,7 @@ func runPluginTest(args []string) error {
 			fmt.Printf("  … and %d more\n", len(msgs)-12)
 			break
 		}
-		t := index.ClipUTF8(m.Text, 100)
+		t := index.ClipUTF8(mask.Text(index.ClipUTF8(m.Text, 4000), index.Masked), 100)
 		fmt.Printf("  [%d] %-9s %s\n", m.Idx, m.Role, strings.ReplaceAll(t, "\n", " "))
 	}
 	return nil

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/pratikgajjar/recall/mask"
 )
 
 // TranscriptOpts controls how a session is rendered. Both CLI (recall show)
@@ -58,6 +60,13 @@ const DefaultMaxChars = 20000
 // so typical results pass through whole and only the outliers are clipped.
 const DefaultToolChars = 600
 
+// Masked stands for a credential in what the index gives a reader: session
+// text is full of pasted keys, and whoever reads a search has no use for one.
+// Text is masked before it is cut, since half a token no longer looks like one.
+const Masked = "<masked>"
+
+func hide(s string) string { return mask.Text(s, Masked) }
+
 // clipToolBody trims an over-long tool result, replacing the tail with a count
 // of what was dropped. The marker is explicit so a reader knows to go and get
 // the rest (recall show --tool-chars 0, or just re-run the command) rather than
@@ -104,7 +113,7 @@ func ArgSummary(raw json.RawMessage) string {
 		if !ok || v == "" {
 			continue
 		}
-		v = strings.TrimSpace(strings.ReplaceAll(v, "\n", " "))
+		v = strings.TrimSpace(strings.ReplaceAll(hide(v), "\n", " "))
 		if len(v) > toolArgMax {
 			v = ClipUTF8(v, toolArgMax) + "\u2026"
 		}
@@ -166,7 +175,7 @@ func ToolCallText(name string, raw json.RawMessage) string {
 	if len(body) == 0 {
 		return ArgSummary(raw)
 	}
-	s := strings.Join(body, "\n")
+	s := hide(strings.Join(body, "\n"))
 	if len(s) > sentBodyMax {
 		s = ClipUTF8(s, sentBodyMax) + "\u2026"
 	}
@@ -309,7 +318,7 @@ func RenderTranscript(w io.Writer, s *Session, msgs []Message, opts TranscriptOp
 		header += "  role=" + strings.ToLower(strings.TrimSpace(opts.Roles))
 	}
 	if !opts.OmitHeader {
-		fmt.Fprintf(w, "# %s\n%s\n\n", s.Title, header)
+		fmt.Fprintf(w, "# %s\n%s\n\n", hide(s.Title), header)
 	}
 	// Budget the body. A request like range='0:500' is an agent asking for half a
 	// session; answering it literally costs ~200k characters, almost never all of
@@ -326,7 +335,7 @@ func RenderTranscript(w io.Writer, s *Session, msgs []Message, opts TranscriptOp
 			stopped = i
 			break
 		}
-		body := strings.TrimSpace(m.Text)
+		body := strings.TrimSpace(hide(m.Text))
 		if body == "" {
 			n, _ := fmt.Fprintf(w, "## %d %s\n_(empty)_\n\n", i, roleLabel(m.Role))
 			written += n
@@ -460,7 +469,7 @@ func renderOutlineAt(w io.Writer, s *Session, msgs []Message, opts TranscriptOpt
 	if roleFilter != nil {
 		header += "  role=" + strings.ToLower(strings.TrimSpace(opts.Roles))
 	}
-	fmt.Fprintf(w, "# %s\n%s\n\n", s.Title, header)
+	fmt.Fprintf(w, "# %s\n%s\n\n", hide(s.Title), header)
 
 	// Consecutive tool messages collapse into a single run line. In an agent
 	// session they are the majority of messages, and the first line of a command's
@@ -543,7 +552,7 @@ func renderOutlineAt(w io.Writer, s *Session, msgs []Message, opts TranscriptOpt
 			continue
 		}
 		flushRun()
-		first := strings.TrimSpace(m.Text)
+		first := strings.TrimSpace(hide(ClipUTF8(m.Text, 4*ExcerptMax))) // the line shows 100 characters
 		if nl := strings.IndexByte(first, '\n'); nl > 0 {
 			first = first[:nl]
 		}

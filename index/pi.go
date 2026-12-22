@@ -133,7 +133,7 @@ func TitleFromPrompt(p string) string {
 	}
 	p = strings.NewReplacer("<command-name>", "", "</command-name>", " ",
 		"<command-args>", "", "<command-message>", "", "</command-message>", " ").Replace(p)
-	p = strings.Join(strings.Fields(p), " ")
+	p = strings.Join(strings.Fields(hide(p)), " ")
 	if len(p) > 80 {
 		p = ClipUTF8(p, 80)
 	}
@@ -271,7 +271,7 @@ func (m PiMessage) Text() string {
 				b.WriteString(a)
 			}
 		case "toolResult":
-			if s := p.Content.str; s != "" {
+			if s := hide(p.Content.str); s != "" {
 				if len(s) > 400 {
 					s = ClipUTF8(s, 400)
 				}
@@ -285,7 +285,7 @@ func (m PiMessage) Text() string {
 				if inner.Text == "" {
 					continue
 				}
-				t := inner.Text
+				t := hide(inner.Text)
 				if len(t) > 400 {
 					t = ClipUTF8(t, 400)
 				}

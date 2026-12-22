@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/pratikgajjar/recall/index"
+	"github.com/pratikgajjar/recall/mask"
 )
 
 // version is set by goreleaser via -ldflags "-X main.version=..." (a plain
@@ -1014,6 +1015,10 @@ func printTranscriptTo(ctx context.Context, w io.Writer, ix *Index, id string, a
 		return err
 	}
 	if asJSON {
+		s.Title = mask.Text(s.Title, index.Masked)
+		for i := range msgs {
+			msgs[i].Text = mask.Text(msgs[i].Text, index.Masked)
+		}
 		return JSONNewEncoder(w).Encode(map[string]any{
 			"session":  s,
 			"messages": msgs,

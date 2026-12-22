@@ -1,0 +1,358 @@
+package mask
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"math/rand"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+)
+
+const (
+	alnum = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+	b64   = alnum + "+/"
+	hexa  = "0123456789abcdef"
+	caps  = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+)
+
+// made returns n made-up characters, always the same for a seed. Tokens are
+// built here, never written out, so no scanner takes one for real.
+func made(seed int64, class string, n int) string {
+	r := rand.New(rand.NewSource(seed))
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = class[r.Intn(len(class))]
+	}
+	b[n/2], b[n/3], b[n/4] = '7', 'K', 'q' // every class a look asks for
+	if class == hexa {
+		b[n/3], b[n/4] = 'a', 'f'
+	}
+	if class == caps {
+		b[n/4] = 'Q'
+	}
+	return string(b)
+}
+
+func enc(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
+
+func pem(kind string) (block, body string) {
+	var b strings.Builder
+	for i := range 12 {
+		b.WriteString(made(int64(100+i), b64, 64) + "\n")
+	}
+	body = b.String()
+	return "-----BEGIN " + kind + "-----\n" + body + "-----END " + kind + "-----", body
+}
+
+// tokens are made-up credentials that need no name beside them.
+func tokens() map[string]string {
+	return map[string]string{
+		"github":         "ghp_" + made(1, alnum, 36),
+		"github app":     "ghs_" + made(2, alnum, 36),
+		"github cut":     "ghp_" + made(3, alnum, 14),
+		"github fine":    "github_pat_" + made(4, alnum, 22) + "_" + made(5, alnum, 59),
+		"aws id":         "AKIA" + made(6, caps, 16),
+		"aws session id": "ASIA" + made(7, caps, 16),
+		"slack bot":      "xoxb-" + "123456789012-1234567890123-" + made(8, alnum, 24),
+		"slack user":     "xoxp-" + "123456789012-123456789012-1234567890123-" + made(9, hexa, 32),
+		"slack browser":  "xoxc-" + "123456789012-123456789012-1234567890123-" + made(10, hexa, 64),
+		"slack app":      "xapp-1-A0123456789-1234567890123-" + made(11, hexa, 64),
+		"slack config":   "xoxe.xoxp-1-" + made(12, alnum, 60),
+		"google":         "AIza" + made(13, alnum, 35),
+		"google oauth":   "ya29." + made(14, alnum, 60),
+		"anthropic":      "sk-ant-api03-" + made(15, alnum+"-_", 93) + "AA",
+		"openai":         "sk-proj-" + made(16, alnum+"-_", 120),
+		"openai old":     "sk-" + made(17, alnum, 48),
+		"stripe":         "sk_live_" + made(18, alnum, 24),
+		"linear":         "lin_api_" + made(19, alnum, 40),
+		"jwt":            "eyJhbGciOiJIUzI1NiJ9.eyJ" + made(20, alnum, 40) + "." + made(21, alnum, 43),
+		"npm":            "npm_" + made(22, alnum, 36),
+		"sendgrid":       "SG." + made(23, alnum, 22) + "." + made(24, alnum, 43),
+	}
+}
+
+// Every token is masked whatever stands around it, and nothing of it is left.
+func TestTokens(t *testing.T) {
+	around := []string{
+		"%s", "here: %s.", "use `%s` please", "*%s*", "<https://x.dev/a?b=%s|link>", "a\n%s\nb", "\\n%s\\n", "(%s)", "\"%s\"",
+		"TOKEN=%s", "export GH=\"%s\" && x", "%%20%s", "https://%s@github.com/o/r", "Authorization: Bearer %s", "«%s»",
+	}
+	for name, tok := range tokens() {
+		for _, a := range around {
+			in := strings.Replace(strings.ReplaceAll(a, "%%", "%"), "%s", tok, 1)
+			got := Text(in, "<masked>")
+			if leaks(got, tok) || !strings.Contains(got, "<masked>") {
+				t.Errorf("%s in %q: %q", name, a, got)
+			}
+			if again := Text(got, "<masked>"); again != got {
+				t.Errorf("%s in %q masked twice: %q, then %q", name, a, got, again)
+			}
+		}
+	}
+}
+
+// leaks says got still shows 10 characters in a row of tok's random part.
+func leaks(got, tok string) bool {
+	tail := tok[min(len(tok)/3, 12):]
+	for i := 0; i+10 <= len(tail); i++ {
+		if strings.Contains(got, tail[i:i+10]) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestEncodedAndSplit(t *testing.T) {
+	gh := "ghp_" + made(1, alnum, 36)
+	pw := made(30, alnum, 16)
+	basic := enc("x-access-token:" + gh)
+	aws := made(31, b64, 40)
+	key, keyBody := pem("RSA PRIVATE KEY")
+	ssh, sshBody := pem("OPENSSH PRIVATE KEY")
+	pgp, pgpBody := pem("PGP PRIVATE KEY BLOCK")
+	an, sl := tokens()["anthropic"], tokens()["slack bot"]
+	long := enc("x-access-token:" + "github_pat_" + made(4, alnum, 82))
+	for name, c := range map[string]struct{ in, tok string }{
+		"basic header":          {"curl -H 'Authorization: Basic " + basic + "' x", basic},
+		"basic git config":      {`git -c http.extraheader="AUTHORIZATION: basic ` + basic + `" fetch`, basic},
+		"basic no name":         {"it sent Basic " + basic + " and failed", basic},
+		"basic word password":   {"Authorization: Basic " + enc("deploy:correct-horse"), enc("deploy:correct-horse")},
+		"basic no user":         {"Authorization: Basic " + enc(":"+pw), enc(":" + pw)},
+		"basic key as user":     {"Authorization: Basic " + enc("rk_"+pw+":"), enc("rk_" + pw + ":")},
+		"basic json escaped":    {`{\"Authorization\":\"Basic ` + basic + `\"}`, basic},
+		"basic percent":         {"h=Basic%20" + url.QueryEscape(basic), basic},
+		"basic wrapped":         {"Authorization: Basic " + long[:76] + "\n" + long[76:] + "\nnext line", long},
+		"base64 alone":          {"payload " + basic + " end", basic},
+		"base64 twice":          {"payload " + enc(basic) + " end", enc(basic)},
+		"base64url":             {"p=" + base64.RawURLEncoding.EncodeToString([]byte("token ~~~ "+gh)), base64.RawURLEncoding.EncodeToString([]byte("token ~~~ " + gh))},
+		"base64 of a key":       {"KEY_B64: " + enc(key), enc(key)},
+		"percent prefix":        {"q=" + strings.Replace(gh, "_", "%5F", 1), gh},
+		"split by newline":      {"ghp_" + gh[4:20] + "\n" + gh[20:] + "\nnext", gh},
+		"split by indent":       {"  " + gh[:9] + "\n    " + gh[9:], gh},
+		"split by continuation": {gh[:20] + "\\\n" + gh[20:], gh},
+		"concatenated":          {`t = "` + gh[:20] + `" + "` + gh[20:] + `"`, gh},
+		"concatenated python":   {"t = ('" + gh[:20] + "'\n     '" + gh[20:] + "')", gh},
+		"anthropic split":       {an[:60] + "\n" + an[60:] + "\nnext", an},
+		"slack split":           {sl[:30] + "\" +\n  \"" + sl[30:], sl},
+		"zero width":            {gh[:12] + "\u200b" + gh[12:24] + "\u2060" + gh[24:] + " after", gh},
+		"soft hyphen first":     {"g\u00adhp_" + gh[4:], gh},
+		"url password":          {"postgres://app:" + pw + "@db:5432/x", pw},
+		"url password percent":  {"postgres://app:%21" + pw + "@db/x", pw},
+		"url password hash":     {"postgres://app:Xk#" + pw + "@db/x", pw},
+		"url password dollar":   {"redis://:$" + pw + "@cache:6379", pw},
+		"signed url":            {"https://b.s3.amazonaws.com/o?X-Amz-Expires=60&amp;X-Amz-Signature=" + made(32, hexa, 64) + "&x=1", made(32, hexa, 64)},
+		"url token param":       {"<https://x.dev/cb?access_token=" + pw + "|open>", pw},
+		"slack webhook":         {"https://hooks.slack.com/services/T0123/B0123/" + made(33, alnum, 24), made(33, alnum, 24)},
+		"aws secret by name":    {"aws_secret_access_key = " + aws, aws},
+		"aws secret slash":      {"aws_secret_access_key = /" + aws[1:], aws[1:]},
+		"aws pair in csv":       {"AKIA" + made(6, caps, 16) + "," + aws, aws},
+		"rsa key":               {"k:\n" + key + "\nok", keyBody},
+		"ssh key":               {ssh, sshBody},
+		"pgp key":               {pgp, pgpBody},
+		"key cut off":           {key[:400], keyBody},
+		"key on one line":       {strings.ReplaceAll(key, "\n", `\n`), keyBody[:64]},
+		"named":                 {"api_key: " + pw, pw},
+		"named bold":            {"*Password:* `" + pw + "`", pw},
+		"named json":            {`{"clientSecret": "` + pw + `"}`, pw},
+		"named env":             {"STRIPE_KEY=" + pw, pw},
+		"named header":          {"X-Api-Key: " + pw, pw},
+		"named flag":            {"tool --token " + pw + " run", pw},
+		"named cookie":          {"cookie=" + pw, pw},
+		"curl user":             {"curl -u me:" + pw + " https://x", pw},
+		"password bracket":      {"password: Abc9(x7Kq2", "Abc9(x7Kq2"},
+		"short password":        {"wifi password: 48291374", "48291374"},
+	} {
+		got := Text(c.in, "<masked>")
+		left := c.tok
+		if len(left) < 12 {
+			if strings.Contains(got, left) {
+				t.Errorf("%s: %q", name, got)
+			}
+		} else if leaks(got, left) {
+			t.Errorf("%s: %q", name, got)
+		}
+		if !strings.Contains(got, "<masked>") {
+			t.Errorf("%s: no mask in %q", name, got)
+		}
+	}
+	for in, want := range map[string]string{
+		"Basic " + basic + " and more":                                             "Basic <masked> and more",
+		"A=" + an + "\nOTHER_VARIABLE_NAME=x\nB=" + sl + "\nLONG_VARIABLE_NAME2=y": "A=<masked>\nOTHER_VARIABLE_NAME=x\nB=<masked>\nLONG_VARIABLE_NAME2=y",
+		"password: hunter22, then go":                                              "password: <masked>, then go",
+		"postgres://u:hunter22@db/app live":                                        "postgres://u:<masked>@db/app live",
+		"a " + gh + " b " + gh + " c":                                              "a <masked> b <masked> c",
+		"x " + gh[:20] + "\n" + gh[20:] + "\nnext line":                            "x <masked>\nnext line",
+	} {
+		if got := Text(in, "<masked>"); got != want {
+			t.Errorf("Text(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// Forms a review of this package got past it.
+func TestHiddenForms(t *testing.T) {
+	gh, pw := "ghp_"+made(1, alnum, 36), "Zq"+made(30, alnum, 16)
+	basic, ant := enc("x-access-token:"+gh), "sk-ant-api03-"+made(20, b64[:62], 95)
+	_, body := pem("PRIVATE KEY")
+	for _, c := range []struct{ in, tok string }{
+		{"DOCKER_CONFIG_JSON_B64=" + basic, basic},
+		{"SERVICE_ACCOUNT_JSON_B64=" + enc("-----BEGIN PRIVATE KEY-----\n"+body), enc("-----BEGIN PRIVATE KEY-----\n" + body)[40:]},
+		{"https://x.dev/cb/" + basic, basic},
+		{"\x1b[32m" + ant, ant}, {"\x1b[01;31m\x1b[K" + ant, ant}, {`\u001b[32m` + ant, ant}, {`a\u003d` + ant, ant},
+		{gh[:9] + "\x1b[0m" + gh[9:], gh}, {gh[:9] + "\u200e" + gh[9:], gh}, {gh[:9] + "\u2062" + gh[9:], gh},
+		{"«sk»" + ant[2:], ant}, {"«password»=" + pw, pw}, {"Authorization: «Basic» " + basic, basic},
+		{`password="!` + pw + `"`, pw}, {`password="$` + pw + `"`, pw}, {`password: '@` + pw + `'`, pw}, {`password="ab,` + pw + `"`, pw},
+		{"password=" + pw + ";x" + pw, pw}, {"password: $" + pw, pw},
+		{"Cookie: a=b; session=" + pw + "; theme=dark", pw}, {"curl -H 'Cookie: sid=" + made(31, hexa, 64) + "; x=1'", made(31, hexa, 64)},
+		{"Set-Cookie: connect.sid=" + pw + "; Path=/", pw},
+		{"https://" + pw + "@github.com/a/b", pw}, {"https://" + pw + ":x-oauth-basic@github.com/a/b", pw},
+		{"eyJ" + made(51, alnum, 3000) + ".eyJ" + made(52, alnum, 80) + "." + made(53, alnum, 40), made(52, alnum, 80)},
+		{`{"name":"DB_PASSWORD","value":"` + pw + `"}`, pw}, {`{\"name\": \"DB_PASSWORD\", \"value\": \"` + pw + `\"}`, pw},
+		{"password:\n  " + pw + "\nnext", pw}, {"<password>" + pw + "</password>", pw}, {"sshpass -p " + pw + " ssh x", pw},
+		{"https://discord.com/api/webhooks/123456789/" + made(54, alnum, 68), made(54, alnum, 68)},
+	} {
+		if got := Text(c.in, "<masked>"); leaks(got, c.tok) || !strings.Contains(got, "<masked>") {
+			t.Errorf("%.120q: %.200q", c.in, got)
+		}
+	}
+	for _, v := range []string{pw + ".", pw + ")", pw + "*", "$" + pw, "!" + pw, pw[:8] + ";" + pw[8:], pw[:8] + "'" + pw[8:], pw[:8] + " " + pw[8:]} {
+		if got := Value("password", v, "<masked>"); got != "<masked>" {
+			t.Errorf("Value(%q) = %q", v, got)
+		}
+		raw, _ := json.Marshal(map[string]string{"password": v})
+		if got := JSON(raw, "<masked>"); leaks(string(got), pw) {
+			t.Errorf("%s", got)
+		}
+	}
+	for _, in := range []string{
+		`{"secrets":["` + pw + `","` + pw + `x"],"n":1}`, `[{"name":"DB_PASSWORD","value":"` + pw + `"}]`,
+		`{"a":"cut ` + gh, "{\"a\":\"raw\nline " + gh + "\"}", `{"a":"bad \q ` + gh + `"}`, `{"cookie":"sid=` + pw + `; a=b"}`,
+	} {
+		if got := string(JSON([]byte(in), "<masked>")); leaks(got, gh) || leaks(got, pw) {
+			t.Errorf("%s: %s", in, got)
+		}
+	}
+	if got := JSON([]byte(`{"secrets":["a"],"next":"`+pw+`"}`), "<masked>"); !strings.Contains(string(got), pw) {
+		t.Errorf("an array's name outlives it: %s", got)
+	}
+}
+
+// What people and agents need to read stays, byte for byte.
+func TestStays(t *testing.T) {
+	png := "iVBORw0KGgoAAAANSUhEUgAA" + made(40, b64, 4000)
+	for _, s := range []string{
+		"merged 8ffc0030, was " + made(41, hexa, 40) + " and sha256:" + made(42, hexa, 64),
+		"task-01a29bdc-22ea-7eab-9e92-6817042f81ab in session 01a29bdc-8a7a-78b4-b962-847c4c1225e2",
+		"<@U0BG0TS82UE> in <#C0CRVTG98RY|zuzu-rfr> at 1794071976.302419",
+		"https://mem0.slack.com/archives/D0CRVTG98RY/p1794071976302419?thread_ts=1794071976.302419&cid=D0CRVTG98RY",
+		"https://github.com/mem0ai/zuzu/pull/3180/files#diff-" + made(43, hexa, 64),
+		"https://app.example.com/x?id=42&tab=Usage2&utm_source=slack2024 and https://x.dev:8080/a?email=a@b.co",
+		"http://localhost:3000?email=foo@bar.com",
+		"data:image/png;base64," + png,
+		`{"type":"image","data":"` + png + `"}`,
+		"tokens: 1200000, max_tokens: 4096, cache_read_tokens=1834012, token_count: 88123a1",
+		"password: required. token: see the thread. secret: none, api_key: null",
+		"password is reset; the token expired; HTTP Basic authentication, a Bearer token-based flow",
+		"Authorization: Basic authentication is not supported",
+		"Authorization: AWS4-HMAC-SHA256 Credential=x",
+		"GITHUB_TOKEN=$GITHUB_TOKEN TOKEN2=${SECRETS_V2} token={{ .Token2 }} key=<API_KEY_V2>",
+		"token = os.environ['TOKEN2'] ; apiKey: process.env.API_KEY2, secret := cfg.DBPass1",
+		"const token = getToken2(user); password = get_pw1(); token = sign2(ctx, user)",
+		"`/login?code=${encodeURI(c.code2)}`",
+		"accessToken: AccessTokenProvider",
+		"password:r.Password9}))(x) token := strings.TrimPrefix9(u[1].Path) pass = req.Body9!.value token: `iso-${id9}`",
+		"# Keeps the token: EnricoOwner/publish-unit-results",
+		"postgres://postgres:postgres@localhost:5432/app postgres://${USER1}:${PASS1}@db/x https://u:****@h.io/",
+		"sort_key=created_at_2 cache_key: user42profile primary_key=id1234567 token_url: https://a/b2",
+		"https://u:%3Csaved%3E@x.dev/a?sig=%3Csaved%3E&access_token=%3CTOKEN2%3E",
+		"docker build --secret id=npmrc2,src=.npmrc2 . --password-stdin registry1.example.com",
+		"arn:aws:iam::654457323386:role/ctrl-dev2 654457323386.dkr.ecr.us-west-2.amazonaws.com/x:v12",
+		"claude-opus-4-1-20250805 gpt-5.2-codex sk-learn 1.4.2 task-force-2024-planning-session",
+		"the regex gh[pousr]_ and the prefix ghp_ and github_pat_ or xoxb- or AKIA or sk-ant-",
+		"key: value2024, the key: 12345678, monkey: business99x",
+		"~/ambitious/mem-zero/mirror/control-plane-go/internal/fleet/config/config.go:595",
+		"-----BEGIN PRIVATE KEY----- is how a key starts",
+		"-----BEGIN PUBLIC KEY-----\n" + made(44, b64, 64) + "\n-----END PUBLIC KEY-----",
+		enc("just a long note about nothing in particular, written twice over"),
+		"2026-12-22T03:47:32.379245213Z took 1m2.5s, 12076kB",
+		"日本語のメッセージ、鍵ではない: 値",
+		"--- PASS: TestSearchV2 (0.01s)\n--- PASS: TestCredentialsAreMaskedInRows (0.10s)\npass: TestSearchV2",
+		"token: internal/auth/token2.go:44 ?key=ENG-1234567 https://x.dev/cb?code=ERR_TIMEOUT_504&key=01a29bdc-22ea-7eab-9e92-6817042f81ab",
+		"auth: oauth2-proxy, docker run -u 1000:1000abcd12, auth=01a29bdc-22ea-7eab-9e92-6817042f81ab secret: MEM0_API_KEY2",
+		"\x1b[32mok\x1b[0m «staging» alpha7 took 2s, <token>none</token>, git clone https://github.com/a/b2@v2",
+		"password:\n  secretName: db2 password=\"must be 8 characters\" password: !Ref DbSecret2Arn",
+		"Cookie: theme=dark; lang=en",
+	} {
+		if got := Text(s, "<masked>"); got != s {
+			t.Errorf("changed:\n%.300q\n%.300q", s, got)
+		}
+	}
+}
+
+func TestJSON(t *testing.T) {
+	gh, pw := "ghp_"+made(1, alnum, 36), made(30, alnum, 16)
+	inner, _ := json.Marshal(map[string]string{"cmd": "curl -H \"Authorization: Bearer " + pw + "\""})
+	doc := map[string]any{
+		"n": 12345678901234567, "sha": made(41, hexa, 40), "text": "a <b> & " + gh, "nested": string(inner),
+		"args": map[string]any{"password": pw, "list": []string{"x", gh}, "token": nil}, gh: 1,
+	}
+	raw, _ := json.Marshal(doc)
+	got := JSON(raw, "<masked>")
+	if !json.Valid(got) || leaks(string(got), gh) || leaks(string(got), pw) {
+		t.Fatalf("%s", got)
+	}
+	if !strings.Contains(string(got), `"n":12345678901234567`) || !strings.Contains(string(got), made(41, hexa, 40)) {
+		t.Fatalf("changed what is no secret: %s", got)
+	}
+	plain := []byte(`{ "a" : "x\u003cy", "n":1.0 }` + "\n" + `{"b":"\"q\\"}`)
+	if got := JSON(plain, "<masked>"); string(got) != string(plain) {
+		t.Fatalf("%s", got)
+	}
+}
+
+// A search shows a few words around a match: a piece of a token there no
+// longer looks like one.
+func TestSnippet(t *testing.T) {
+	gh := "github_pat_" + made(4, alnum, 22) + "_" + made(5, alnum, 59)
+	full := "deploy with " + gh + " from the runner box, then remove it"
+	for _, s := range []string{
+		"…" + gh[34:] + " from the «runner» box…",
+		"deploy with «github»_pat_" + gh[11:],
+		"…pat_«" + gh[11:33] + "»_" + gh[34:] + " from…",
+	} {
+		if got := Snippet(s, full, "<masked>", false); leaks(got, gh) || !strings.Contains(got, "<masked>") {
+			t.Errorf("%q: %q", s, got)
+		}
+	}
+	if got, want := Snippet("…from the «runner» box…", full, "<masked>", false), "…from the «runner» box…"; got != want {
+		t.Errorf("%q, want %q", got, want)
+	}
+	if got, want := Snippet("…"+gh[34:]+" from the «runner» box…", full, "<masked>", false), "…<masked> from the «runner» box…"; got != want {
+		t.Errorf("%q, want %q", got, want)
+	}
+	// A window cut inside the token: only its tail is there at all.
+	cut := gh[40:] + " from the runner box"
+	if got, want := Snippet(gh[40:]+" from the «runner» box", cut, "<masked>", true), "<masked> from the «runner» box"; got != want {
+		t.Errorf("%q, want %q", got, want)
+	}
+	if got, want := Snippet("…tests «pass» here…", "all tests pass here now", "<masked>", true), "…tests «pass» here…"; got != want {
+		t.Errorf("%q, want %q", got, want)
+	}
+}
+
+// No text takes long: 200 KB dense with what each pattern starts on.
+func TestLinear(t *testing.T) {
+	for _, unit := range []string{"a:", "a=", "token:a:", "a-", "a.a.", "x=y=", `\"k\":`, "%41", "ghp_a", "sk-ant-a-", "xoxb-", "xoxb-1",
+		"AKIA ", "://a:", "-----BEGIN PRIVATE KEY-----", "basic a ", "--token ", "aGVsbG8gd29ybGQg", made(50, b64, 64) + "\n", "word ", "'+'", "\n", "eyJ", "-u a:", "\x1b[0m", "«", "a/", "password=\"", "cookie: a=", "<a>", "password:\n", "eyJ."} {
+		text := strings.Repeat(unit, 200_000/len(unit))
+		start := time.Now()
+		Text(text, "<masked>")
+		if took := time.Since(start); took > 20*time.Second {
+			t.Errorf("200 KB of %q took %v", unit, took)
+		} else {
+			t.Logf("%q %v", unit, took)
+		}
+	}
+}
