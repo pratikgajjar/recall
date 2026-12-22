@@ -467,6 +467,7 @@ func TestLinear(t *testing.T) {
 			Value("password", text, "<masked>")
 			JSON([]byte(`{"a":[`+text), "<masked>")
 			Snippet("…word «a» b…", text, "<masked>", true)
+			Cut(text, 1, len(text)-1, "<masked>", true)
 			took = min(took, time.Since(start))
 		}
 		if took > 6*time.Second {
@@ -481,22 +482,30 @@ func TestLinear(t *testing.T) {
 // has before its body, shows none of the body.
 func TestCutKeyWithHeaders(t *testing.T) {
 	line := strings.Repeat("Zq7Xk2VbR4", 7)[:64]
-	for _, nl := range []string{"\n", "\r\n", `\n`} {
+	for _, nl := range []string{"\n", "\r\n", `\n`, " "} {
 		for _, head := range []string{
-			"-----BEGIN RSA PRIVATE KEY-----" + nl + "Proc-Type: 4,ENCRYPTED" + nl + "DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF" + nl + nl,
-			"-----BEGIN PGP PRIVATE KEY BLOCK-----" + nl + "Version: GnuPG v2" + nl + nl,
-			"-----BEGIN PGP PRIVATE KEY BLOCK-----" + nl + nl,
+			"RSA PRIVATE KEY-----" + nl + "Proc-Type: 4,ENCRYPTED" + nl + "DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF" + nl + nl,
+			"PGP PRIVATE KEY BLOCK-----" + nl + "Version: GnuPG v2" + nl + nl,
+			"PGP PRIVATE KEY BLOCK-----" + nl + "Version: GnuPG v2" + nl + "Comment:" + nl + nl,
+			"PGP PRIVATE KEY BLOCK-----" + nl + `Comment: made on HOST\user` + nl + nl,
+			"PGP PRIVATE KEY BLOCK-----" + nl + nl,
 		} {
-			for _, body := range []string{line[:20], line + nl + line + nl + line[:7]} {
-				if got := Text("key: "+head+body, "***"); strings.Contains(got, line[:8]) || !strings.HasPrefix(got, "key: -----BEGIN") {
+			for _, body := range []string{line, line + nl + line + nl + line[:7]} {
+				if got := Text("key: -----BEGIN "+head+body, "***"); strings.Contains(got, line[:8]) || !strings.HasPrefix(got, "key: -----BEGIN") {
 					t.Errorf("%q", got)
 				}
 			}
 		}
 	}
-	const prose = "-----BEGIN PRIVATE KEY-----\nNote: this is how a key starts"
-	if got := Text(prose, "***"); got != prose {
-		t.Errorf("prose changed: %q", got)
+	for _, prose := range []string{
+		"Note: this is how a key starts",
+		"Status: failed\ninternal/server/handlers/upload.go:12: bad header",
+		"Name: api\nserviceAccountName: runner",
+		"Host: example.com\n\nplease include these headers everywhere",
+	} {
+		if prose = "-----BEGIN PRIVATE KEY-----\n" + prose; Text(prose, "***") != prose {
+			t.Errorf("prose changed: %q", Text(prose, "***"))
+		}
 	}
 }
 
@@ -504,7 +513,12 @@ func TestCutKeyWithHeaders(t *testing.T) {
 // in the piece, and leaves one it still finds as written.
 func TestCut(t *testing.T) {
 	gh, aws := "ghp_"+made(51, alnum, 36), made(52, alnum, 38)+"a7"
+	pw, line := made(55, alnum, 24), made(56, b64, 64)+"\n"
 	for _, c := range []struct{ text, secret string }{
+		// A neighbour's evidence goes with what is hidden.
+		{"x -----BEGIN PRIVATE KEY-----\n" + line + line + line + "password: " + pw + " ok", pw},
+		{"x -----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n\n" + line + line + line + "password: " + pw + " ok", pw},
+		{"x aws_token: prod-" + "AK" + "IAZQ3DRSTUVWXY2345 " + aws + " ok", aws},
 		{"push with " + gh + " now", gh},
 		{"push with " + gh[:20] + "\n    " + gh[20:] + " now", gh},
 		{"id " + "AK" + "IAZQ3DRSTUVWXY2345 " + aws + " in the console", aws},
