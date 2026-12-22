@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -40,5 +41,56 @@ func TestASearchStopsWithItsContext(t *testing.T) {
 	cancel()
 	if _, err := newTestIndex(t).SearchContext(ctx, "x", SearchOpts{}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("got %v, want context canceled", err)
+	}
+}
+
+// Best-ranked matches a time window leaves out hide no match inside it, and a
+// title that ranks below them does not take a message's place.
+func TestASearchReadsPastAPoolItCannotShow(t *testing.T) {
+	const day = 86_400_000
+	add := func(ix *Index, n int, name string, at int64, title, text string) {
+		t.Helper()
+		var ss []Session
+		var ms []Message
+		for i := range n {
+			id := fmt.Sprintf("%s%03d", name, i)
+			ss = append(ss, Session{Source: "pi", SourceID: id, Project: "/p", Title: title, StartedAt: at, EndedAt: at + 1, MsgCount: 1})
+			ms = append(ms, Message{SourceID: id, Role: "user", TS: at, Text: text})
+		}
+		if err := ix.IngestBatch(t.Context(), "pi", ss, ms); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ix := newTestIndex(t)
+	add(ix, 300, "late", 200*day, "x", "alpha beta")
+	add(ix, 2, "early", day, "x", "alpha beta"+strings.Repeat(" other", 40))
+	for _, q := range []string{"alpha", "alpha beta"} {
+		for _, o := range []SearchOpts{{Before: 100 * day}, {Before: 100 * day, Project: "/p"}} {
+			if hits, err := ix.Search(q, o); err != nil || len(hits) != 2 || hits[0].MsgIdx != 0 {
+				t.Errorf("%q %+v: %d hits, %v; want the 2 early messages", q, o, len(hits), err)
+			}
+		}
+	}
+
+	ix = newTestIndex(t)
+	add(ix, 300, "late", 200*day, "alpha", "alpha alpha")
+	add(ix, 10, "said", day, "x", "alpha one two three")
+	add(ix, 5, "titled", day, "alpha"+strings.Repeat(" long", 30), "y")
+	add(ix, 400, "other", day, "x", "y")
+	hits, err := ix.Search("alpha", SearchOpts{Before: 100 * day, Limit: 5})
+	if err != nil || len(hits) != 5 {
+		t.Fatal(len(hits), err)
+	}
+	for _, h := range hits {
+		if h.Role == "title" {
+			t.Errorf("a weaker title took a message's place: %s", h.SessionID)
+		}
+	}
+
+	// Of equal matches, the newest.
+	ix = newTestIndex(t)
+	add(ix, 1000, "s", day, "x", "continue")
+	if hits, err := ix.Search("continue", SearchOpts{Project: "/p"}); err != nil || len(hits) != 30 || hits[0].SessionID < "pi:s760" {
+		t.Errorf("%d hits, %v, first %+v; want the newest of the equals", len(hits), err, hits[:min(1, len(hits))])
 	}
 }

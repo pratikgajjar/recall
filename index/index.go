@@ -1453,9 +1453,7 @@ const rowSessionSQL = `COALESCE((SELECT CASE WHEN r.hi >= f.rowid THEN r.session
 // A match on a common word has 100,000 rows. Reading each, to filter it or to
 // order it by more than bm25, is a random disk read a row: one search inside a
 // session took 40 s on a cold cache. So the filters that name sessions are
-// resolved before any row is read, and the recency tiebreak applies to a pool
-// of the best rows by bm25. It only ever reorders near-ties, so the top of the
-// ranking is the only place it did anything.
+// resolved before any row is read, and only a pool of the best rows is.
 func (ix *Index) searchMatch(ctx context.Context, ftsQuery string, opts SearchOpts) ([]Hit, error) {
 	limit := opts.Limit
 	if limit <= 0 {
@@ -1479,6 +1477,7 @@ func (ix *Index) searchMatch(ctx context.Context, ftsQuery string, opts SearchOp
 	if len(of) > 0 {
 		rows, rowArgs = " AND "+ix.rowSession+" IN (SELECT s.id FROM sessions s WHERE "+strings.Join(of, " AND ")+")", ofArgs
 	}
+	filtered := len(of) > 0 || opts.After > 0 || opts.Before > 0
 	// Leave out the caller in SQL, before LIMIT: dropping its rows after the
 	// scan underfilled the page, and emptied it when the caller held them all.
 	if opts.ExcludeSession != "" {
@@ -1506,13 +1505,20 @@ func (ix *Index) searchMatch(ctx context.Context, ftsQuery string, opts SearchOp
 	}
 	of = append([]string{"sessions_fts MATCH ?"}, of...)
 
+	// A filtered search picks its pool in the order it shows, the tiebreak too.
+	// One of everything has the most matches: there bm25 alone picks it.
+	place := "rank"
+	if filtered {
+		place = "rank - COALESCE((SELECT started_at FROM sessions WHERE id = pk), 0) / 1.0e13"
+	}
 	q := `
 WITH top AS MATERIALIZED (
-  SELECT f.rowid AS id, bm25(messages_fts, 0.0, 0.0, 0.0, 0.0, 1.0, ` + tailWeightSQL + `, 0.0) AS rank
-    FROM messages_fts f
-   WHERE messages_fts MATCH ? AND f.rowid >= ?` + rows + `
-   ORDER BY rank LIMIT ?)
-SELECT id, source, source_id, project, title, started_at, idx, role, snippet, rank, at, head, tail, day, (SELECT COUNT(*) FROM top) FROM (
+  SELECT id, rank, ` + place + ` AS place FROM (
+    SELECT f.rowid AS id, ` + ix.rowSession + ` AS pk, bm25(messages_fts, 0.0, 0.0, 0.0, 0.0, 1.0, ` + tailWeightSQL + `, 0.0) AS rank
+      FROM messages_fts f
+     WHERE messages_fts MATCH ? AND f.rowid >= ?` + rows + `)
+   ORDER BY place, id DESC LIMIT ?)
+SELECT id, source, source_id, project, title, started_at, idx, role, snippet, rank, at, head, tail, day FROM (
   SELECT s.id AS id, s.source AS source, s.source_id AS source_id,
          COALESCE(s.project,'') AS project, COALESCE(s.title,'') AS title,
          COALESCE(s.started_at,0) AS started_at,
@@ -1533,44 +1539,57 @@ SELECT id, source, source_id, project, title, started_at, idx, role, snippet, ra
          sessions_fts.title AS head, '' AS tail, '' AS day
     FROM sessions_fts JOIN sessions s ON s.id = sessions_fts.session_pk
    WHERE ` + strings.Join(of, " AND ") + `
+  UNION ALL   -- the pool itself: its last place and its size, also when no row of it is shown
+  SELECT '', '', '', '', '', 0, 0, '', '', COALESCE(MAX(place),0), COUNT(*), '', '', '' FROM top
 )
 ORDER BY (rank * 1.0) - (started_at / 1.0e13) ASC`
 	body := withDays(ftsQuery, opts)
 	// Rows collapse to one hit per session, and a pool can be dominated by a
 	// handful of talkative sessions: a search for 15 came back with 6 while 30
-	// other sessions matched every term. When that happens, look deeper rather
-	// than under-deliver — the caller asked for more and more exists. A time
-	// window no day token names can leave out a whole pool, so there it looks
-	// until the matches run out.
+	// other sessions matched every term. A time window can leave out all of it.
+	// So look deeper while the page is short, or holds a title placed after the
+	// pool's last: an unread message may be better. A filtered search goes on until
+	// the matches run out; one of everything stops where more is not worth it.
 	for pool, attempt := max(limit*poolFactor, poolMin), 0; ; pool, attempt = pool*poolGrowthFactor, attempt+1 {
 		args := slices.Concat([]any{body, opts.minRowid}, rowArgs, []any{pool, body}, saidArgs, []any{ftsQuery}, ofArgs)
 		res, err := ix.db.QueryContext(ctx, q, args...)
 		if err != nil {
 			return nil, err
 		}
-		hits, ranked, err := ix.scanHits(res, opts)
+		hits, top, err := ix.scanHits(res, opts)
 		res.Close()
 		if err != nil {
 			return nil, err
 		}
-		if len(hits) >= limit || ranked < pool || said == "" && attempt >= poolGrowthSteps {
-			return hits[:min(limit, len(hits))], nil
+		page := hits[:min(limit, len(hits))]
+		full := len(page) == limit && !slices.ContainsFunc(page, func(h Hit) bool { return h.Rank-float64(h.StartedAt)/1.0e13 > top.last })
+		if full || top.size < pool || !filtered && attempt >= poolGrowthSteps {
+			return page, nil
 		}
 	}
 }
 
-// scanHits reads result rows and collapses them the way the caller expects. It
-// also reports how many matches were ranked for them, so a caller can tell a
-// short result from a truncated one.
-func (ix *Index) scanHits(rows *sql.Rows, opts SearchOpts) ([]Hit, int, error) {
+// ranked is the pool of matches a search ranked: how many, and the last place.
+type ranked struct {
+	size int
+	last float64
+}
+
+// scanHits reads result rows and collapses them the way the caller expects. The
+// row without a session is the pool they came from.
+func (ix *Index) scanHits(rows *sql.Rows, opts SearchOpts) ([]Hit, ranked, error) {
 	var hits []Hit
-	ranked := 0
+	var top ranked
 	seen := map[string]int{}
 	for rows.Next() {
 		var h Hit
 		if err := rows.Scan(&h.SessionID, &h.Source, &h.SourceID, &h.Project, &h.Title,
-			&h.StartedAt, &h.MsgIdx, &h.Role, &h.Snippet, &h.Rank, &h.At, &h.head, &h.tail, &h.day, &ranked); err != nil {
-			return nil, 0, err
+			&h.StartedAt, &h.MsgIdx, &h.Role, &h.Snippet, &h.Rank, &h.At, &h.head, &h.tail, &h.day); err != nil {
+			return nil, top, err
+		}
+		if h.SessionID == "" {
+			top = ranked{int(h.At), h.Rank}
+			continue
 		}
 		if opts.ExcludeSession != "" && h.SessionID == opts.ExcludeSession {
 			continue
@@ -1592,7 +1611,7 @@ func (ix *Index) scanHits(rows *sql.Rows, opts SearchOpts) ([]Hit, int, error) {
 		seen[key] = len(hits)
 		hits = append(hits, h)
 	}
-	return hits, ranked, rows.Err()
+	return hits, top, rows.Err()
 }
 
 // dayMasked ends the `day` of a row whose text was masked before it was
