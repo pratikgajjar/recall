@@ -19,10 +19,10 @@ SANS = "-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif"
 
 SOURCES = [
     ("pi", "~/.pi/agent/sessions", "#7ee787"),
-    ("Claude Code", "~/.claude/projects", "#f0a46c"),
     ("Codex", "~/.codex/sessions", "#79c0ff"),
-    ("Cursor", "state.vscdb, read-only", "#d2a8ff"),
-    ("Lua plugins", "~/.recall/plugins", "#8b949e"),
+    ("Claude Code", "through a plugin", "#f0a46c"),
+    ("Cursor", "through a plugin", "#d2a8ff"),
+    ("Your own data", "through a Lua plugin", "#8b949e"),
 ]
 
 
@@ -110,8 +110,8 @@ def flow() -> str:
     parts.append(caption("4. recall show reads the full session from its source", .72, 1))
 
     return svg(476, "How recall works",
-               "recall index reads new lines from pi, Claude Code, Codex, Cursor and Lua plugin sources"
-               " into a local SQLite FTS5 index. recall find searches the index. recall show reads the"
+               "recall index reads new lines from pi and Codex, and through plugins from Claude Code, Cursor"
+               " and your own data, into a local SQLite FTS5 index. recall find searches the index. recall show reads the"
                " full session again from its source.", parts)
 
 
@@ -144,7 +144,7 @@ KINDS = [
     ("Markdown, text", 'kind = "file"', "notes, memory, skills", "#79c0ff"),
     ("SQLite key/value", 'kind = "kv"', "Cursor-style stores", "#d2a8ff"),
 ]
-FEATURES = ["incremental scan", "BM25 search", "show, related", "tags, facets", "stats, --json"]
+FEATURES = ["incremental scan", "BM25 search", "show, open", "--tag source:", "stats, --json"]
 
 
 def plugins() -> str:
@@ -185,7 +185,7 @@ def plugins() -> str:
         parts.append(dot(p, HOT, .60, s, 4))
 
     parts.append(f'<text x="24" y="342" fill="{DIM}" font-family="{SANS}" font-size="12.5">recall does all of the I/O: it walks files, reads only new lines, and stores the checkpoint.</text>')
-    parts.append(f'<text x="24" y="362" fill="{DIM}" font-family="{SANS}" font-size="12.5">The built-in Go adapters for pi, Claude Code, Codex and Cursor make the same contract. '
+    parts.append(f'<text x="24" y="362" fill="{DIM}" font-family="{SANS}" font-size="12.5">The built-in Go adapters for pi and Codex make the same contract. '
                  f'recall memory is a Lua plugin.</text>')
     parts.append(caption("1. recall reads the bytes and keeps the checkpoint", 0, .42, 412))
     parts.append(caption("2. the plugin changes the bytes into sessions and messages", .42, .62, 412))
@@ -193,7 +193,7 @@ def plugins() -> str:
     return svg(436, "Index anything: one contract, BM25 search for each source",
                "A Lua plugin of kind line, file or kv changes JSONL, Markdown or SQLite bytes into sessions"
                " and messages. recall does all I/O and gives every source incremental scans, BM25 search,"
-               " show, related, tags, facets, stats and JSON output.", parts)
+               " show, open, source filters, stats and JSON output.", parts)
 
 
 def main() -> None:

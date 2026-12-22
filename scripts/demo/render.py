@@ -21,8 +21,8 @@ from pathlib import Path
 CHROMIUM = os.environ.get("CHROMIUM", "/Applications/Chromium.app/Contents/MacOS/Chromium")
 HERE = Path(__file__).resolve().parent
 CLI_COMMANDS = [
-    ["checkout", "--limit", "3"],
-    ["flaky checkout test", "--context", "1", "--limit", "1"],
+    ["find", "checkout", "--limit", "3"],
+    ["find", "flaky checkout test", "--context", "1", "--limit", "1"],
 ]
 SOURCE_COLOURS = {"pi": "#7ee787", "claude": "#f0a46c", "codex": "#79c0ff"}
 FG, BG = "#c9d1d9", "#161b22"
@@ -85,12 +85,14 @@ def cli(binary: str, out_png: str) -> None:
         home = Path(tmp).resolve() / "home"
         home.mkdir()
         subprocess.run([sys.executable, HERE / "corpus.py", home], check=True)
-        env = dict(os.environ, HOME=str(home))
+        env = {k: v for k, v in os.environ.items() if k not in ("RECALL_INDEX", "PI_SESSION_ID")}
+        env |= {"HOME": str(home), "RECALL_SOVA_URL": "off"}
+        subprocess.run([binary, "plugin", "install", "claude"], env=env, check=True, capture_output=True)
         subprocess.run([binary, "index"], env=env, check=True, capture_output=True)
         lines = []
         for args in CLI_COMMANDS:
             out = subprocess.run([binary, *args], env=env, cwd=home, capture_output=True,
-                                 text=True, check=False).stdout.rstrip("\n")
+                                 text=True, check=True).stdout.rstrip("\n")
             shown = " ".join(f'"{a}"' if " " in a else a for a in args)
             lines.append(f'<span class="p">~/code/shop-api $</span> <span class="c">recall {html.escape(shown)}</span>')
             lines.extend(colour_cli(l) for l in out.splitlines())

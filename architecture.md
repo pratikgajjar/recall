@@ -104,7 +104,7 @@ the row `estimated` so the UI can print it as `~`.
 | `recall.json(bytes)` | full decode to a Lua table (escape hatch) |
 | `recall.lines(s)` | split into a line array |
 | `recall.time(s [, fmt])` | parse → unix ms (`rfc3339`\|`unix_ms`\|`unix_s`\|Go layout) |
-| `recall.truncate(s, n)` | cap text length |
+| `recall.truncate(s, n)` | cap text at `n` bytes, never inside a character |
 
 Authors write glue, never a JSON or time parser; the heavy work stays in Go.
 

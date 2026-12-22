@@ -8,12 +8,15 @@ content is invented, so the screenshot shows no real project or person.
 """
 
 import json
+import os
 import sys
 import uuid
 from datetime import date, timedelta
 from pathlib import Path
 
-HOME = Path(sys.argv[1]).resolve()
+# abspath, not resolve(): on macOS /tmp is a link to /private/tmp, and recall
+# shortens a project to ~ only when it starts with HOME as given.
+HOME = Path(os.path.abspath(sys.argv[1]))
 
 
 def ago(days: int) -> str:
