@@ -1248,7 +1248,7 @@ func runStats(args []string) error {
 }
 
 // exportStatsCSV writes the two stats tables as CSV: <prefix>projects.csv and
-// <prefix>models.csv. Numbers go out raw — no 8.2B, no $, no ~ — because the
+// <prefix>models.csv. Numbers go out raw — no 1.0B, no $, no ~ — because the
 // point of exporting is to do arithmetic on them elsewhere. The `estimated`
 // column carries what the ~ meant, so a spreadsheet can filter guesses out.
 // Row caps (--projects/--models) are deliberately ignored here; an export is
