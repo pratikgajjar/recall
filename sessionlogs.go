@@ -139,24 +139,6 @@ func (l *sessionLogs) replace(path string) error {
 	return l.addOthers(sid)
 }
 
-// refile indexes the log at path, which the index holds as part of session old,
-// under its own id. Session old goes first, from its other logs: a scan that
-// stops in between has saved no state for path, and takes it up again.
-func (l *sessionLogs) refile(path, old string) error {
-	l.known[old] = slices.DeleteFunc(l.known[old], func(p string) bool { return p == path })
-	if !l.whole[old] {
-		if l.batch(old) != nil {
-			if err := l.be.flush(); err != nil {
-				return err
-			}
-		}
-		if err := l.addOthers(old); err != nil {
-			return err
-		}
-	}
-	return l.replace(path)
-}
-
 // finish indexes the sessions left for the end of the scan and flushes.
 func (l *sessionLogs) finish() error {
 	for _, sid := range slices.Sorted(maps.Keys(l.late)) {

@@ -15,7 +15,7 @@ type fileState struct {
 	Idx    int    `json:"i"`
 	SID    string `json:"d,omitempty"`
 	// Own says SID, which the log's name does not hold, is the log's own id.
-	// Codex states without it can hold the parent's; see scanFile in codex.go.
+	// Codex states without it can hold the parent's; see dropMisfiled in codex.go.
 	Own bool `json:"n,omitempty"`
 }
 

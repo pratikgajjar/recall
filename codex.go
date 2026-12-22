@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -74,6 +75,7 @@ func (a *CodexAdapter) Scan(ctx context.Context, prev string) ([]Session, []Mess
 
 func (a *CodexAdapter) ScanStream(ctx context.Context, prev string, emit EmitFunc) error {
 	prevMap := parseFileCkpt(prev)
+	dropMisfiled(prevMap)
 	nextMap := map[string]fileState{}
 	be := newBatchEmitter(emit, func() string { return encodeFileCkpt(nextMap) }, a.batchSessions)
 
@@ -111,11 +113,6 @@ func (a *CodexAdapter) scanFile(ctx context.Context, path string, d fs.DirEntry,
 	size, mtime := st.Size(), st.ModTime().UnixNano()
 	prevSt, ok := logs.state(path)
 
-	// Up to v0.15.2 a fork's log was indexed under its parent's id, over the
-	// parent's messages.
-	if ok && prevSt.SID != "" && !prevSt.Own && !nameHolds(path, prevSt.SID) {
-		return logs.refile(path, prevSt.SID)
-	}
 	if ok && prevSt.Size == size && prevSt.MTime == mtime {
 		logs.next[path] = prevSt
 		return nil
@@ -133,6 +130,20 @@ func (a *CodexAdapter) scanFile(ctx context.Context, path string, d fs.DirEntry,
 		}
 	}
 	return logs.replace(path)
+}
+
+// dropMisfiled forgets the state of every log of a session that holds a fork's
+// log. Up to v0.15.2 one was indexed under its parent's id, over the parent's
+// messages. With no state they are all read whole, wherever they are now, and
+// a scan that stops or cannot read one leaves it to the next.
+func dropMisfiled(prev map[string]fileState) {
+	bad := map[string]bool{}
+	for p, st := range prev {
+		if st.SID != "" && !st.Own && !nameHolds(p, st.SID) {
+			bad[st.SID] = true
+		}
+	}
+	maps.DeleteFunc(prev, func(_ string, st fileState) bool { return bad[st.SID] })
 }
 
 func nameHolds(path, sid string) bool { return strings.Contains(logName(path), sid) }
