@@ -756,9 +756,24 @@ func ShortProject(p string) string {
 	return p
 }
 
+// Truncate caps s at n characters (runes, not bytes), the last one "…" when
+// it cuts. A byte cut split CJK titles and paths mid-character.
 func Truncate(s string, n int) string {
-	if len(s) <= n {
+	if n <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= n {
 		return s
 	}
-	return s[:n-1] + "…"
+	if n == 1 {
+		return "…"
+	}
+	count := 0
+	for i := range s {
+		if count == n-1 {
+			return s[:i] + "…"
+		}
+		count++
+	}
+	return s
 }
