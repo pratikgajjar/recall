@@ -9,7 +9,7 @@ Read-only full-text search over your past pi and Codex sessions (Claude Code and
 
 ```bash
 recall find "import cycle proto" --limit 5   # ranked hits with session_id and msg; --json to parse
-recall show pi:01a2956d-…                # a hit's transcript
+recall show pi:019f5c10-…                # a hit's transcript
 recall memory "deploy policy"                 # memory files
 ```
 
@@ -22,7 +22,7 @@ It is FTS, not semantic: query with concrete identifiers (errors, symbols, paths
 Sessions can be 30k+ messages, and an outline costs about 10x what a search inside costs for the same landing spot. For a known topic:
 
 ```bash
-recall find "connection pool timeout" --in pi:01a2956d-… --context 10
+recall find "connection pool timeout" --in pi:019f5c10-… --context 10
 ```
 
 `--context N` prints the messages around each hit, like `grep -C`: 5 to check a detail, 10 to read the exchange. `--in .` is the current Pi session (`PI_SESSION_ID`), which recovers something said before a compaction. Without `--context`, `find --in` gives `msg=N`; read `show <id> --range N-5:N+5`.

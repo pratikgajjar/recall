@@ -176,7 +176,7 @@ func TestEncodedAndSplit(t *testing.T) {
 		"named flag":            {"tool --token " + pw + " run", pw},
 		"named cookie":          {"cookie=" + pw, pw},
 		"curl long user":        {"curl --user me:" + pw + " https://x", pw},
-		"curl user plus":        {"`curl -u bob+ci@mem0.ai:" + pw + "`", pw},
+		"curl user plus":        {"`curl -u bob+ci@example.com:" + pw + "`", pw},
 		"curl user percent":     {"curl -u bob%40x.io:" + pw + " https://x", pw},
 		"curl user variable":    {"curl -u $USER:" + pw + " https://x", pw},
 		"curl user phone":       {"curl -u +bob:" + pw + " x", pw},
@@ -338,11 +338,11 @@ func TestHiddenForms(t *testing.T) {
 func TestStays(t *testing.T) {
 	png := "iVBORw0KGgoAAAANSUhEUgAA" + made(40, b64, 4000)
 	for _, s := range []string{
-		"merged 8ffc0030, was " + made(41, hexa, 40) + " and sha256:" + made(42, hexa, 64),
-		"task-01a29bdc-22ea-7eab-9e92-6817042f81ab in session 01a29bdc-8a7a-78b4-b962-847c4c1225e2",
-		"<@U0BG0TS82UE> in <#C0CRVTG98RY|zuzu-rfr> at 1794071976.302419",
-		"https://mem0.slack.com/archives/D0CRVTG98RY/p1794071976302419?thread_ts=1794071976.302419&cid=D0CRVTG98RY",
-		"https://github.com/mem0ai/zuzu/pull/3180/files#diff-" + made(43, hexa, 64),
+		"merged 5bde0172, was " + made(41, hexa, 40) + " and sha256:" + made(42, hexa, 64),
+		"task-019f3a7c-5d18-7c42-8b6e-2f90d1c4a7e3 in session 019f4b2e-91c6-7a05-a3d7-60e8b5f21c94",
+		"<@U0EX4MP7UQ3> in <#C0EX4MP1E98|team-rfr> at 1700000000.123456",
+		"https://acme.slack.com/archives/D0EX4MP1E97/p1700000000123456?thread_ts=1700000000.123456&cid=D0EX4MP1E97",
+		"https://github.com/acme/widgets/pull/1234/files#diff-" + made(43, hexa, 64),
 		"https://app.example.com/x?id=42&tab=Usage2&utm_source=slack2024 and https://x.dev:8080/a?email=a@b.co",
 		"http://localhost:3000?email=foo@bar.com",
 		"data:image/png;base64," + png,
@@ -363,11 +363,11 @@ func TestStays(t *testing.T) {
 		"sort_key=created_at_2 cache_key: user42profile primary_key=id1234567 token_url: https://a/b2",
 		"https://u:%3Csaved%3E@x.dev/a?sig=%3Csaved%3E&access_token=%3CTOKEN2%3E",
 		"docker build --secret id=npmrc2,src=.npmrc2 . --password-stdin registry1.example.com",
-		"arn:aws:iam::654457323386:role/ctrl-dev2 654457323386.dkr.ecr.us-west-2.amazonaws.com/x:v12",
+		"arn:aws:iam::210987654321:role/app-dev2 210987654321.dkr.ecr.us-west-2.amazonaws.com/x:v12",
 		"claude-opus-4-1-20250805 gpt-5.2-codex sk-learn 1.4.2 task-force-2024-planning-session",
 		"the regex gh[pousr]_ and the prefix ghp_ and github_pat_ or xoxb- or AKIA or sk-ant-",
 		"key: value2024, the key: 12345678, monkey: business99x",
-		"~/ambitious/mem-zero/mirror/control-plane-go/internal/fleet/config/config.go:595",
+		"~/projects/acme-one/widget/request-router-go/internal/queue/settings/settings.go:417",
 		"-----BEGIN PRIVATE KEY----- is how a key starts",
 
 		`docker run --user 1000:1000abcd12 x`, `{"a":["git","push","-u","origin"],"sha":"abc12345x"}`, `{"a":"-u x","b":"Zq7abc12"}`, "date -u +T%H:%M:%S9abc", `docker run -u "$(id -u)":"$(id -g)" x`, `git commit -u "fix the bug: abc12345 is gone"`,
@@ -376,11 +376,11 @@ func TestStays(t *testing.T) {
 		"a{-webkit-user-select:none;-moz-user-select:a1b2c3d4e5}",
 		"-----BEGIN PUBLIC KEY-----\n" + made(44, b64, 64) + "\n-----END PUBLIC KEY-----",
 		enc("just a long note about nothing in particular, written twice over"),
-		"2026-12-22T03:47:32.379245213Z took 1m2.5s, 12076kB",
+		"2026-05-01T10:23:45.678912345Z took 1m2.5s, 12076kB",
 		"日本語のメッセージ、鍵ではない: 値",
 		"--- PASS: TestSearchV2/retry_3-of-5 (0.01s)\n    --- PASS: step2-verify (0s)\n--- PASS: TestSearchV2 (0.01s)\n--- PASS: TestCredentialsAreMaskedInRows (0.10s)\npass: TestSearchV2",
-		"token: internal/auth/token2.go:44 ?key=ENG-1234567 https://x.dev/cb?code=ERR_TIMEOUT_504&key=01a29bdc-22ea-7eab-9e92-6817042f81ab",
-		"auth: oauth2-proxy, docker run -u 1000:1000abcd12, auth=01a29bdc-22ea-7eab-9e92-6817042f81ab secret: MEM0_API_KEY2",
+		"token: internal/auth/token2.go:44 ?key=ENG-1234567 https://x.dev/cb?code=ERR_TIMEOUT_504&key=019f3a7c-5d18-7c42-8b6e-2f90d1c4a7e3",
+		"auth: oauth2-proxy, docker run -u 1000:1000abcd12, auth=019f3a7c-5d18-7c42-8b6e-2f90d1c4a7e3 secret: ACME_API_KEY2",
 		"\x1b[32mok\x1b[0m «staging» alpha7 took 2s, <token>none</token>, git clone https://github.com/a/b2@v2",
 		"password:\n  secretName: db2 password=\"must be 8 characters\" password: !Ref DbSecret2Arn",
 		"Cookie: theme=dark; lang=en; ab_test=variant2b", "use sshpass -p with care, mysql -port and redis-cli -a flag, docker run --name mysql -p127.0.0.1:3306:3306 x, login and password reset2 flow",
@@ -457,22 +457,92 @@ func TestSnippet(t *testing.T) {
 // No text takes long: 60 KB dense with what each pattern starts on.
 func TestLinear(t *testing.T) {
 	for _, unit := range []string{"a:", "a=", "token:a:", "a-", "a.a.", "x=y=", `\"k\":`, "%41", "ghp_a", "sk-ant-a-", "xoxb-", "xoxb-1",
-		"AKIA ", "://a:", "-----BEGIN PRIVATE KEY-----", "basic a ", "--token ", "aGVsbG8gd29ybGQg", made(50, b64, 64) + "\n", "word ", "'+'", "\n", "eyJ", "-u a:", "(-u=a:", ",-u=a:", "{-u=a:{", "|--user=a:", "(-u=", "\"-u\",", "curl -sSu ", "-u \"a ", "--proxy-u", "-sSu", "\x1b[0m", "«", "a/", "password=\"", "cookie: a=", "cookie=", "cookie:a=", "password=a;b", "?key=", `{"password":1`, `\n` + made(50, b64, 76), "a <b> token: " + made(55, alnum, 20) + " ", "curl -b ", "mysql -p", "login a password ", "name: a\nvalue:", "Cookie: a1=b2;", `{"a":[`, `"a",`, "<a>", "password:\n", "eyJ.", `\\/`, `\\\\\\\\`, `password:\\n`, `\\u2265`} {
+		"AKIA ", "://a:", "-----BEGIN PRIVATE KEY-----", "-----BEGIN PRIVATE KEY----- Comment: a a a ", "-----BEGIN PRIVATE KEY-----Version: 1 ", "-----BEGIN PRIVATE KEY-----Hash: a-", "-----BEGIN PRIVATE KEY-----\nHash: a\n", "Comment: a ", "basic a ", "--token ", "aGVsbG8gd29ybGQg", made(50, b64, 64) + "\n", "word ", "'+'", "\n", "eyJ", "-u a:", "(-u=a:", ",-u=a:", "{-u=a:{", "|--user=a:", "(-u=", "\"-u\",", "curl -sSu ", "-u \"a ", "--proxy-u", "-sSu", "\x1b[0m", "«", "a/", "password=\"", "cookie: a=", "cookie=", "cookie:a=", "password=a;b", "?key=", `{"password":1`, `\n` + made(50, b64, 76), "a <b> token: " + made(55, alnum, 20) + " ", "curl -b ", "mysql -p", "login a password ", "name: a\nvalue:", "Cookie: a1=b2;", `{"a":[`, `"a",`, "<a>", "password:\n", "eyJ.", `\\/`, `\\\\\\\\`, `password:\\n`, `\\u2265`} {
 		text := strings.Repeat(unit, 60_000/len(unit))
-		took := time.Hour
-		for try := 0; try < 3 && took > 6*time.Second; try++ { // a busy box is slow once, a bad pattern every time
-			start := time.Now()
-			Text(text, "<masked>")
-			Value("cookie", text, "<masked>")
-			Value("password", text, "<masked>")
-			JSON([]byte(`{"a":[`+text), "<masked>")
-			Snippet("…word «a» b…", text, "<masked>", true)
-			took = min(took, time.Since(start))
+		for name, f := range map[string]func(){
+			"Text":           func() { Text(text, "<masked>") },
+			"Value cookie":   func() { Value("cookie", text, "<masked>") },
+			"Value password": func() { Value("password", text, "<masked>") },
+			"JSON":           func() { JSON([]byte(`{"a":[`+text), "<masked>") },
+			"Snippet":        func() { Snippet("…word «a» b…", text, "<masked>", true) },
+			"Cut":            func() { Cut(text, 1, len(text)-1, "<masked>", true) },
+		} {
+			took := time.Hour
+			for try := 0; try < 3 && took > 6*time.Second; try++ { // a busy box is slow once, a bad pattern every time
+				start := time.Now()
+				f()
+				took = min(took, time.Since(start))
+			}
+			if took > 6*time.Second {
+				t.Errorf("%s of 60 KB of %q took %v", name, unit, took)
+			} else if took > time.Second {
+				t.Logf("%s %q %v", name, unit, took)
+			}
 		}
-		if took > 6*time.Second {
-			t.Errorf("60 KB of %q took %v", unit, took)
-		} else {
-			t.Logf("%q %v", unit, took)
+	}
+}
+
+// A key cut before its END, with the header lines an encrypted or a PGP one
+// has before its body, shows none of the body.
+func TestCutKeyWithHeaders(t *testing.T) {
+	line := strings.Repeat("Zq7Xk2VbR4", 7)[:64]
+	for _, nl := range []string{"\n", "\r\n", `\n`, " "} {
+		for _, head := range []string{
+			"RSA PRIVATE KEY-----" + nl + "Proc-Type: 4,ENCRYPTED" + nl + "DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF" + nl + nl,
+			"PGP PRIVATE KEY BLOCK-----" + nl + "Version: GnuPG v2" + nl + nl,
+			"PGP PRIVATE KEY BLOCK-----" + nl + "Version: GnuPG v2" + nl + "Comment:" + nl + nl,
+			"PGP PRIVATE KEY BLOCK-----" + nl + `Comment: made on HOST\user --- a-` + nl + nl,
+			"PGP PRIVATE KEY BLOCK-----" + nl + nl,
+		} {
+			for _, body := range []string{line, line + nl + line + nl + line[:7]} {
+				if got := Text("key: -----BEGIN "+head+body, "***"); strings.Contains(got, line[:8]) || !strings.HasPrefix(got, "key: -----BEGIN") {
+					t.Errorf("%q", got)
+				}
+			}
+		}
+	}
+	next := "-----BEGIN RSA PRIVATE KEY----- Proc-Type: 4,ENCRYPTED -----BEGIN RSA PRIVATE KEY----- " + line[:22] + " " + line
+	if got := Text(next, "***"); strings.Contains(got, line[:8]) {
+		t.Errorf("a header read over the next key: %q", got)
+	}
+	for _, prose := range []string{
+		"Note: this is how a key starts",
+		"Status: failed\ninternal/server/handlers/upload.go:12: bad header",
+		"Name: api\nserviceAccountName: runner",
+		"Host: example.com\n\nplease include these headers everywhere",
+	} {
+		if prose = "-----BEGIN PRIVATE KEY-----\n" + prose; Text(prose, "***") != prose {
+			t.Errorf("prose changed: %q", Text(prose, "***"))
+		}
+	}
+}
+
+// Every cut of a text shows no part of a credential that Text no longer finds
+// in the piece, and leaves one it still finds as written.
+func TestCut(t *testing.T) {
+	gh, aws := "ghp_"+made(51, alnum, 36), made(52, alnum, 38)+"a7"
+	pw, line := made(55, alnum, 24), made(56, b64, 64)+"\n"
+	for _, c := range []struct{ text, secret string }{
+		// A neighbour's evidence goes with what is hidden.
+		{"x -----BEGIN PRIVATE KEY-----\n" + line + line + line + "password: " + pw + " ok", pw},
+		{"x -----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n\n" + line + line + line + "password: " + pw + " ok", pw},
+		{"x aws_token: prod-" + "AK" + "IAZQ3DRSTUVWXY2345 " + aws + " ok", aws},
+		{"push with " + gh + " now", gh},
+		{"push with " + gh[:20] + "\n    " + gh[20:] + " now", gh},
+		{"id " + "AK" + "IAZQ3DRSTUVWXY2345 " + aws + " in the console", aws},
+		{"DB_PASSWORD=" + made(53, alnum, 24) + " and more", made(53, alnum, 24)},
+		{"# app\npassword:\n" + made(54, alnum, 24) + "\nuser: app", made(54, alnum, 24)},
+	} {
+		whole := Text(c.text, "***")
+		for i := 0; i <= len(c.text); i++ {
+			for _, piece := range []string{Cut(c.text, 0, i, "***", false), Cut(c.text, i, len(c.text), "***", false)} {
+				if got := Text(piece, "***"); leaks(got, c.secret) {
+					t.Errorf("cut at %d of %q: %q", i, whole, got)
+				}
+			}
+		}
+		if got := Cut(c.text, 1, len(c.text)-1, "***", false); got != c.text[1:len(c.text)-1] {
+			t.Errorf("a whole credential changed: %q", got)
 		}
 	}
 }

@@ -47,19 +47,19 @@ func TestSinceFiltersOnMessageTime(t *testing.T) {
 }
 
 // Gap 4: the OR fallback ORs only words that carry meaning, and a time like
-// "7:00" is a phrase of the tokens it was indexed as, so the AND pass finds it.
+// "1:00" is a phrase of the tokens it was indexed as, so the AND pass finds it.
 func TestOrTermsAndTimePhrases(t *testing.T) {
-	terms := ftsTerms("report moves to 7:00 AM PT")
-	if got := strings.Join(orTerms(terms), "|"); got != `"report"|"moves"` {
-		t.Errorf("orTerms = %q, want report|moves", got)
+	terms := ftsTerms("picnic moves to 1:00 PM PT")
+	if got := strings.Join(orTerms(terms), "|"); got != `"picnic"|"moves"` {
+		t.Errorf("orTerms = %q, want picnic|moves", got)
 	}
-	if len(orTerms(ftsTerms("to AM 7 of the"))) != 0 {
+	if len(orTerms(ftsTerms("to PM 1 of the"))) != 0 {
 		t.Error("stopwords and 1-2 character terms must not reach the OR pass")
 	}
 	ix := newTestIndex(t)
 	sess := []Session{{Source: "pi", SourceID: "s", Title: "t", StartedAt: 1}}
 	msgs := []Message{{SourceID: "s", Idx: 0, Role: "assistant", TS: 2,
-		Text: "The report moves to 7:00 AM PT for the one read-only pull"}}
+		Text: "The picnic moves to 1:00 PM PT by the old lighthouse"}}
 	if err := ix.IngestBatch(context.Background(), "pi", sess, msgs); err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +68,7 @@ func TestOrTermsAndTimePhrases(t *testing.T) {
 		t.Fatalf("AND pass should match a time as a phrase: %v %+v", err, hits)
 	}
 	// No AND match: the OR pass still answers, from the meaningful words.
-	hits, err = ix.Search("report zzzunseen to AM", SearchOpts{})
+	hits, err = ix.Search("picnic zzzunseen to PM", SearchOpts{})
 	if err != nil || len(hits) != 1 {
 		t.Fatalf("OR fallback: %v %+v", err, hits)
 	}

@@ -1389,8 +1389,8 @@ func (ix *Index) SearchContext(ctx context.Context, query string, opts SearchOpt
 }
 
 // orCandidates bounds the OR pass: it ranks at most this many matching rows,
-// the most recently indexed. ORing "report moves to 7:00 AM PT" once ranked
-// every message holding any of those words — 8s with --since, 33s under load.
+// the most recently indexed. ORing a sentence of common words once ranked
+// every message holding any of them — 8s with --since, 33s under load.
 const orCandidates = 4000
 
 // searchAny runs terms as an OR query over at most orCandidates rows. FTS5
