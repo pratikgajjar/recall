@@ -662,7 +662,7 @@ func (ix *Index) IngestWithMeta(ctx context.Context, source string, sessions []S
 				var res sql.Result
 				var err error
 				for _, r := range rowsFor {
-					res, err = insFTS.Exec(pk, m.Idx, m.Role, m.TS, r[0], r[1], dayToken(m.TS))
+					res, err = insFTS.Exec(pk, m.Idx, m.Role, m.TS, r[0], r[1], dayToken(m.TS)+dayMasked)
 					if err != nil {
 						return fmt.Errorf("append msg %s/%d: %w", pk, m.Idx, err)
 					}
@@ -738,7 +738,7 @@ func (ix *Index) IngestWithMeta(ctx context.Context, source string, sessions []S
 				at = s.StartedAt
 			}
 			for _, r := range rowsFor {
-				res, err := insFTS.Exec(pk, m.Idx, m.Role, at, r[0], r[1], dayToken(at))
+				res, err := insFTS.Exec(pk, m.Idx, m.Role, at, r[0], r[1], dayToken(at)+dayMasked)
 				if err != nil {
 					return fmt.Errorf("insert msg %s/%d: %w", pk, m.Idx, err)
 				}
@@ -1317,6 +1317,22 @@ type Hit struct {
 	// At is when the matched message was written (the session's start for a
 	// title hit, or a source that records no message times).
 	At int64 `json:"at_ms,omitempty"`
+
+	// The row the snippet was cut from, for hideHit: a message's opening or
+	// a title, or a later window of a message, and its day.
+	head, tail, day string
+}
+
+// hideHit masks what a hit shows. Only hits that are returned pay for it.
+func hideHit(h *Hit) {
+	if inner, ok := strings.CutPrefix(h.Snippet, "["); ok && h.MsgIdx < 0 { // a title's
+		h.Snippet = "[" + mask.Snippet(strings.TrimSuffix(inner, "]"), h.head, Masked, false) + "]"
+	} else {
+		cut := h.head == "" && !strings.HasSuffix(h.day, dayMasked)
+		h.Snippet = mask.Snippet(h.Snippet, h.head+h.tail, Masked, cut)
+	}
+	h.Title = hide(h.Title)
+	h.head, h.tail, h.day = "", "", ""
 }
 
 func (h Hit) StartedTime() time.Time { return time.UnixMilli(h.StartedAt) }
@@ -1344,6 +1360,9 @@ func (ix *Index) Search(query string, opts SearchOpts) ([]Hit, error) {
 		if any := orTerms(terms); len(any) > 0 {
 			hits, err = ix.searchAny(any, opts)
 		}
+	}
+	for i := range hits {
+		hideHit(&hits[i])
 	}
 	return hits, err
 }
@@ -1479,7 +1498,7 @@ func (ix *Index) searchMatch(ftsQuery string, opts SearchOpts) ([]Hit, error) {
          '['||snippet(sessions_fts, 1, '«', '»', '…', 12)||']' AS snippet,
          bm25(sessions_fts) * 1.4 AS rank,   -- title hits get a small boost
          COALESCE(s.started_at,0) AS at,
-         sessions_fts.title AS head, '' AS tail
+         sessions_fts.title AS head, '' AS tail, '' AS day
     FROM sessions_fts JOIN sessions s ON s.id = sessions_fts.session_pk
    WHERE ` + strings.Join(titleWhere, " AND ")
 	if opts.SessionID != "" {
@@ -1488,7 +1507,7 @@ func (ix *Index) searchMatch(ftsQuery string, opts SearchOpts) ([]Hit, error) {
 	}
 
 	q := `
-SELECT id, source, source_id, project, title, started_at, idx, role, snippet, rank, at, head, tail FROM (
+SELECT id, source, source_id, project, title, started_at, idx, role, snippet, rank, at, head, tail, day FROM (
   SELECT s.id AS id, s.source AS source, s.source_id AS source_id,
          COALESCE(s.project,'') AS project, COALESCE(s.title,'') AS title,
          COALESCE(s.started_at,0) AS started_at,
@@ -1496,7 +1515,7 @@ SELECT id, source, source_id, project, title, started_at, idx, role, snippet, ra
          snippet(messages_fts, -1, '«', '»', '…', 12) AS snippet,
          bm25(messages_fts, 0.0, 0.0, 0.0, 0.0, 1.0, ` + tailWeightSQL + `, 0.0) AS rank,
          ` + msgTimeSQL + ` AS at,
-         f.text AS head, f.tail AS tail
+         f.text AS head, f.tail AS tail, f.day AS day
     FROM messages_fts f JOIN sessions s ON s.id = f.session_pk
    WHERE ` + strings.Join(bodyWhere, " AND ") + titleUnion + `
 )
@@ -1531,17 +1550,10 @@ func (ix *Index) scanHitsCounted(rows *sql.Rows, opts SearchOpts) ([]Hit, int, e
 	for rows.Next() {
 		scanned++
 		var h Hit
-		var head, tail string // the row's text: its message's opening, or a later window
 		if err := rows.Scan(&h.SessionID, &h.Source, &h.SourceID, &h.Project, &h.Title,
-			&h.StartedAt, &h.MsgIdx, &h.Role, &h.Snippet, &h.Rank, &h.At, &head, &tail); err != nil {
+			&h.StartedAt, &h.MsgIdx, &h.Role, &h.Snippet, &h.Rank, &h.At, &h.head, &h.tail, &h.day); err != nil {
 			return nil, 0, err
 		}
-		if inner, ok := strings.CutPrefix(h.Snippet, "["); ok && h.MsgIdx < 0 { // a title's
-			h.Snippet = "[" + mask.Snippet(strings.TrimSuffix(inner, "]"), head, Masked, false) + "]"
-		} else {
-			h.Snippet = mask.Snippet(h.Snippet, head+tail, Masked, head == "")
-		}
-		h.Title = hide(h.Title)
 		if opts.ExcludeSession != "" && h.SessionID == opts.ExcludeSession {
 			continue
 		}
@@ -1565,7 +1577,12 @@ func (ix *Index) scanHitsCounted(rows *sql.Rows, opts SearchOpts) ([]Hit, int, e
 	return hits, scanned, rows.Err()
 }
 
-// dayToken is the `day` column's value for a time: its UTC day.
+// dayMasked ends the `day` of a row whose text was masked before it was
+// cut into windows: no window of it starts inside a credential. FTS5 makes no
+// token of it.
+const dayMasked = "."
+
+// dayToken is the `day` column's token for a time: its UTC day.
 func dayToken(ms int64) string {
 	if ms <= 0 {
 		return ""
@@ -1638,14 +1655,14 @@ func (ix *Index) searchPooled(ftsQuery string, opts SearchOpts) ([]Hit, error) {
 		pool = poolMin
 	}
 	q := `
-SELECT id, source, source_id, project, title, started_at, idx, role, snippet, rank, at, head, tail FROM (
+SELECT id, source, source_id, project, title, started_at, idx, role, snippet, rank, at, head, tail, day FROM (
   SELECT s.id AS id, s.source AS source, s.source_id AS source_id,
          COALESCE(s.project,'') AS project, COALESCE(s.title,'') AS title,
          COALESCE(s.started_at,0) AS started_at,
          t.idx AS idx, t.role AS role, t.snippet AS snippet, t.rank AS rank,
          COALESCE(NULLIF(t.at,0), s.started_at, 0) AS at,
-         t.head AS head, t.tail AS tail
-    FROM (SELECT f.session_pk AS pk, f.idx AS idx, f.role AS role, f.at AS at, f.text AS head, f.tail AS tail,
+         t.head AS head, t.tail AS tail, t.day AS day
+    FROM (SELECT f.session_pk AS pk, f.idx AS idx, f.role AS role, f.at AS at, f.text AS head, f.tail AS tail, f.day AS day,
                  snippet(messages_fts, -1, '«', '»', '…', 12) AS snippet,
                  bm25(messages_fts, 0.0, 0.0, 0.0, 0.0, 1.0, ` + tailWeightSQL + `, 0.0) AS rank
             FROM messages_fts f
@@ -1656,7 +1673,7 @@ SELECT id, source, source_id, project, title, started_at, idx, role, snippet, ra
   SELECT s.id, s.source, s.source_id,
          COALESCE(s.project,''), COALESCE(s.title,''),
          COALESCE(s.started_at,0),
-         -1 AS idx, 'title' AS role, t.snippet, t.rank, COALESCE(s.started_at,0), t.head, ''
+         -1 AS idx, 'title' AS role, t.snippet, t.rank, COALESCE(s.started_at,0), t.head, '', ''
     FROM (SELECT sessions_fts.session_pk AS pk, sessions_fts.title AS head,
                  '['||snippet(sessions_fts, 1, '«', '»', '…', 12)||']' AS snippet,
                  bm25(sessions_fts) * 1.4 AS rank   -- title hits get a small boost

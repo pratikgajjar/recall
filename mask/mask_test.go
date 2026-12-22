@@ -191,6 +191,54 @@ func TestEncodedAndSplit(t *testing.T) {
 	}
 }
 
+// Forms a review of this package got past it.
+func TestHiddenForms(t *testing.T) {
+	gh, pw := "ghp_"+made(1, alnum, 36), "Zq"+made(30, alnum, 16)
+	basic, ant := enc("x-access-token:"+gh), "sk-ant-api03-"+made(20, b64[:62], 95)
+	_, body := pem("PRIVATE KEY")
+	for _, c := range []struct{ in, tok string }{
+		{"DOCKER_CONFIG_JSON_B64=" + basic, basic},
+		{"SERVICE_ACCOUNT_JSON_B64=" + enc("-----BEGIN PRIVATE KEY-----\n"+body), enc("-----BEGIN PRIVATE KEY-----\n" + body)[40:]},
+		{"https://x.dev/cb/" + basic, basic},
+		{"\x1b[32m" + ant, ant}, {"\x1b[01;31m\x1b[K" + ant, ant}, {`\u001b[32m` + ant, ant}, {`a\u003d` + ant, ant},
+		{gh[:9] + "\x1b[0m" + gh[9:], gh}, {gh[:9] + "\u200e" + gh[9:], gh}, {gh[:9] + "\u2062" + gh[9:], gh},
+		{"«sk»" + ant[2:], ant}, {"«password»=" + pw, pw}, {"Authorization: «Basic» " + basic, basic},
+		{`password="!` + pw + `"`, pw}, {`password="$` + pw + `"`, pw}, {`password: '@` + pw + `'`, pw}, {`password="ab,` + pw + `"`, pw},
+		{"password=" + pw + ";x" + pw, pw}, {"password: $" + pw, pw},
+		{"Cookie: a=b; session=" + pw + "; theme=dark", pw}, {"curl -H 'Cookie: sid=" + made(31, hexa, 64) + "; x=1'", made(31, hexa, 64)},
+		{"Set-Cookie: connect.sid=" + pw + "; Path=/", pw},
+		{"https://" + pw + "@github.com/a/b", pw}, {"https://" + pw + ":x-oauth-basic@github.com/a/b", pw},
+		{"eyJ" + made(51, alnum, 3000) + ".eyJ" + made(52, alnum, 80) + "." + made(53, alnum, 40), made(52, alnum, 80)},
+		{`{"name":"DB_PASSWORD","value":"` + pw + `"}`, pw}, {`{\"name\": \"DB_PASSWORD\", \"value\": \"` + pw + `\"}`, pw},
+		{"password:\n  " + pw + "\nnext", pw}, {"<password>" + pw + "</password>", pw}, {"sshpass -p " + pw + " ssh x", pw},
+		{"https://discord.com/api/webhooks/123456789/" + made(54, alnum, 68), made(54, alnum, 68)},
+	} {
+		if got := Text(c.in, "<masked>"); leaks(got, c.tok) || !strings.Contains(got, "<masked>") {
+			t.Errorf("%.120q: %.200q", c.in, got)
+		}
+	}
+	for _, v := range []string{pw + ".", pw + ")", pw + "*", "$" + pw, "!" + pw, pw[:8] + ";" + pw[8:], pw[:8] + "'" + pw[8:], pw[:8] + " " + pw[8:]} {
+		if got := Value("password", v, "<masked>"); got != "<masked>" {
+			t.Errorf("Value(%q) = %q", v, got)
+		}
+		raw, _ := json.Marshal(map[string]string{"password": v})
+		if got := JSON(raw, "<masked>"); leaks(string(got), pw) {
+			t.Errorf("%s", got)
+		}
+	}
+	for _, in := range []string{
+		`{"secrets":["` + pw + `","` + pw + `x"],"n":1}`, `[{"name":"DB_PASSWORD","value":"` + pw + `"}]`,
+		`{"a":"cut ` + gh, "{\"a\":\"raw\nline " + gh + "\"}", `{"a":"bad \q ` + gh + `"}`, `{"cookie":"sid=` + pw + `; a=b"}`,
+	} {
+		if got := string(JSON([]byte(in), "<masked>")); leaks(got, gh) || leaks(got, pw) {
+			t.Errorf("%s: %s", in, got)
+		}
+	}
+	if got := JSON([]byte(`{"secrets":["a"],"next":"`+pw+`"}`), "<masked>"); !strings.Contains(string(got), pw) {
+		t.Errorf("an array's name outlives it: %s", got)
+	}
+}
+
 // What people and agents need to read stays, byte for byte.
 func TestStays(t *testing.T) {
 	png := "iVBORw0KGgoAAAANSUhEUgAA" + made(40, b64, 4000)
@@ -218,6 +266,7 @@ func TestStays(t *testing.T) {
 		"# Keeps the token: EnricoOwner/publish-unit-results",
 		"postgres://postgres:postgres@localhost:5432/app postgres://${USER1}:${PASS1}@db/x https://u:****@h.io/",
 		"sort_key=created_at_2 cache_key: user42profile primary_key=id1234567 token_url: https://a/b2",
+		"https://u:%3Csaved%3E@x.dev/a?sig=%3Csaved%3E&access_token=%3CTOKEN2%3E",
 		"docker build --secret id=npmrc2,src=.npmrc2 . --password-stdin registry1.example.com",
 		"arn:aws:iam::654457323386:role/ctrl-dev2 654457323386.dkr.ecr.us-west-2.amazonaws.com/x:v12",
 		"claude-opus-4-1-20250805 gpt-5.2-codex sk-learn 1.4.2 task-force-2024-planning-session",
@@ -229,6 +278,12 @@ func TestStays(t *testing.T) {
 		enc("just a long note about nothing in particular, written twice over"),
 		"2026-12-22T03:47:32.379245213Z took 1m2.5s, 12076kB",
 		"日本語のメッセージ、鍵ではない: 値",
+		"--- PASS: TestSearchV2 (0.01s)\n--- PASS: TestCredentialsAreMaskedInRows (0.10s)\npass: TestSearchV2",
+		"token: internal/auth/token2.go:44 ?key=ENG-1234567 https://x.dev/cb?code=ERR_TIMEOUT_504&key=01a29bdc-22ea-7eab-9e92-6817042f81ab",
+		"auth: oauth2-proxy, docker run -u 1000:1000abcd12, auth=01a29bdc-22ea-7eab-9e92-6817042f81ab secret: MEM0_API_KEY2",
+		"\x1b[32mok\x1b[0m «staging» alpha7 took 2s, <token>none</token>, git clone https://github.com/a/b2@v2",
+		"password:\n  secretName: db2 password=\"must be 8 characters\" password: !Ref DbSecret2Arn",
+		"Cookie: theme=dark; lang=en",
 	} {
 		if got := Text(s, "<masked>"); got != s {
 			t.Errorf("changed:\n%.300q\n%.300q", s, got)
@@ -290,7 +345,7 @@ func TestSnippet(t *testing.T) {
 // No text takes long: 200 KB dense with what each pattern starts on.
 func TestLinear(t *testing.T) {
 	for _, unit := range []string{"a:", "a=", "token:a:", "a-", "a.a.", "x=y=", `\"k\":`, "%41", "ghp_a", "sk-ant-a-", "xoxb-", "xoxb-1",
-		"AKIA ", "://a:", "-----BEGIN PRIVATE KEY-----", "basic a ", "--token ", "aGVsbG8gd29ybGQg", made(50, b64, 64) + "\n", "word ", "'+'", "\n", "eyJ", "-u a:"} {
+		"AKIA ", "://a:", "-----BEGIN PRIVATE KEY-----", "basic a ", "--token ", "aGVsbG8gd29ybGQg", made(50, b64, 64) + "\n", "word ", "'+'", "\n", "eyJ", "-u a:", "\x1b[0m", "«", "a/", "password=\"", "cookie: a=", "<a>", "password:\n", "eyJ."} {
 		text := strings.Repeat(unit, 200_000/len(unit))
 		start := time.Now()
 		Text(text, "<masked>")

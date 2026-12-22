@@ -68,6 +68,18 @@ func TestCredentialsAreMasked(t *testing.T) {
 			}
 		}
 	}
+	// A row masked when written has no cut credential at its start: its first
+	// word stays, though it holds a digit.
+	if err := ix.IngestBatch(context.Background(), "pi", []Session{{Source: "pi", SourceID: "w", StartedAt: 1, MsgCount: 1}},
+		[]Message{{SourceID: "w", TS: 3 * 86_400_000, Role: "user", Text: strings.Repeat("lpha2759 kiwi7 ", 2000)}}); err != nil {
+		t.Fatal(err)
+	}
+	if hits, err := ix.Search("kiwi7", SearchOpts{SessionID: "pi:w"}); err != nil || len(hits) == 0 || strings.Contains(hits[0].Snippet, Masked) {
+		t.Fatalf("%v %v", hits, err)
+	}
+	if hits, err := ix.Search("kiwi7", SearchOpts{After: 2 * 86_400_000, Before: 4 * 86_400_000}); err != nil || len(hits) == 0 {
+		t.Fatalf("the day filter finds nothing: %v %v", hits, err)
+	}
 	s := &Session{Source: "pi", SourceID: "s", Title: title, MsgCount: len(msgs)}
 	for _, opts := range []TranscriptOpts{{}, {Outline: true}, {ToolChars: 60}} {
 		var out strings.Builder
