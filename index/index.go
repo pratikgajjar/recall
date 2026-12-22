@@ -1368,8 +1368,8 @@ func (ix *Index) Search(query string, opts SearchOpts) ([]Hit, error) {
 }
 
 // orCandidates bounds the OR pass: it ranks at most this many matching rows,
-// the most recently indexed. ORing "report moves to 7:00 AM PT" once ranked
-// every message holding any of those words — 8s with --since, 33s under load.
+// the most recently indexed. ORing a sentence of common words once ranked
+// every message holding any of them — 8s with --since, 33s under load.
 const orCandidates = 4000
 
 // searchAny runs terms as an OR query over at most orCandidates rows. FTS5
@@ -1637,9 +1637,8 @@ func (ix *Index) filtered(opts SearchOpts) bool {
 //
 // FTS5 resolves `ORDER BY rank LIMIT n` with a top-n heap. Ordering by an
 // expression instead — the recency tiebreak — defeats that, so every matching
-// row has to be built and sorted: 112,000 of them for a query like "post
-// engineering channel staging is free taking". That was search p95 1,500ms
-// against a 21ms median.
+// row has to be built and sorted: 112,000 of them for a query of common words.
+// That was search p95 1,500ms against a 21ms median.
 //
 // Take a pool of the best rows by pure bm25, which FTS5 does cheaply, and apply
 // the tiebreak to those. The tiebreak only ever reorders near-ties, so the top

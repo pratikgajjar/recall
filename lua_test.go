@@ -281,7 +281,7 @@ func TestLuaCursorAgent(t *testing.T) {
 	sid := "b7c04e91-0000-4d2e-8a3f-1c5b90247def"
 	path := filepath.Join(root, "tmp-cursor-sandbox", "agent-transcripts", sid, sid+".jsonl")
 	writeLines(t, path,
-		`{"role":"user","message":{"content":[{"type":"text","text":"<timestamp>Friday, Apr 24, 2026, 1:10 PM (UTC-7)</timestamp> <user_query>\nCreate hello.txt\n</user_query>"}]}}`,
+		`{"role":"user","message":{"content":[{"type":"text","text":"<timestamp>Friday, May 1, 2026, 10:00 AM (UTC+0)</timestamp> <user_query>\nCreate hello.txt\n</user_query>"}]}}`,
 		`{"role":"assistant","message":{"content":[{"type":"text","text":"[REDACTED]"},{"type":"tool_use","name":"Write","input":{"path":"/tmp/hello.txt","contents":"hi"}}]}}`,
 		`{"role":"assistant","message":{"content":[{"type":"text","text":"[REDACTED]"},{"type":"tool_use","name":"Read","input":{"path":"/tmp/hello.txt"}},{"type":"tool_use","name":"StrReplace","input":{"path":"/tmp/hello.txt","old_string":"hi","new_string":"bye"}}]}}`,
 		`{"role":"assistant","message":{"content":[{"type":"text","text":"Done."}]}}`,
@@ -356,7 +356,7 @@ func TestLuaParityCursorAgent(t *testing.T) {
 	root := t.TempDir()
 	sid := "a1b2c3d4-0000-4444-8888-aaaabbbbcccc"
 	writeLines(t, filepath.Join(root, "home-user-proj", "agent-transcripts", sid, sid+".jsonl"),
-		`{"role":"user","message":{"content":[{"type":"text","text":"<timestamp>Friday, Apr 24, 2026, 1:10 PM (UTC-7)</timestamp> <user_query> refactor the parser </user_query>"}]}}`,
+		`{"role":"user","message":{"content":[{"type":"text","text":"<timestamp>Friday, May 1, 2026, 10:00 AM (UTC+0)</timestamp> <user_query> refactor the parser </user_query>"}]}}`,
 		`{"role":"assistant","message":{"content":[{"type":"text","text":"[REDACTED]"},{"type":"tool_use","name":"Read","input":{"path":"/x"}}]}}`,
 		`{"role":"assistant","message":{"content":[{"type":"tool_use","name":"Write"}]}}`,
 		`{"role":"assistant","message":{"content":[{"type":"text","text":"Done."}]}}`,
@@ -560,7 +560,7 @@ func TestIDFromRelatedKey(t *testing.T) {
 		wantOK        bool
 	}{
 		{"cursor shape", "bubbleId:c1:b2", "bubbleId:", ":", "c1", true},
-		{"uuid id", "bubbleId:0006e07f-93cf:bX", "bubbleId:", ":", "0006e07f-93cf", true},
+		{"uuid id", "bubbleId:a1b2c3d4-e5f6:bX", "bubbleId:", ":", "a1b2c3d4-e5f6", true},
 		{"first-delimiter split", "p:a:b:c", "p:", ":", "a", true},
 		{"empty id rejected", "bubbleId::b2", "bubbleId:", ":", "", false},
 		{"no suffix present", "bubbleId:c1", "bubbleId:", ":", "", false},

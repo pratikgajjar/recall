@@ -59,9 +59,9 @@ func sovaMemoryAdapter(t *testing.T, url string) *luaAdapter {
 // new note re-emits just its subject, whole.
 func TestLuaHTTPSovaMemory(t *testing.T) {
 	f := &fakeMemory{}
-	f.add("system:sova#0000000002000#00", "decisions are kept 30 days", 2000, 10, "https://github.com/x/sova/commit/dbc59f4")
-	f.add("system:sova#0000000001000#00", "tasks keep their ask", 1000, 11)
-	f.add("person:U1#0000000003000#00", "prefers short posts", 3000, 12)
+	f.add("system:sova#0000000002000#00", "walruses are fed at noon", 2000, 10, "https://github.com/x/sova/commit/a1b2c3d")
+	f.add("system:sova#0000000001000#00", "otters sleep holding hands", 1000, 11)
+	f.add("person:U1#0000000003000#00", "likes green apples", 3000, 12)
 	srv := httptest.NewServer(f)
 	defer srv.Close()
 	ad := sovaMemoryAdapter(t, srv.URL)
@@ -80,8 +80,8 @@ func TestLuaHTTPSovaMemory(t *testing.T) {
 	if sova.SourceID != "system:sova" || sova.Title != "system:sova" || sova.MsgCount != 2 || sova.StartedAt != 1000 || sova.EndedAt != 2000 {
 		t.Fatalf("system:sova = %+v", sova)
 	}
-	if msgs[0].Idx != 0 || !strings.HasPrefix(msgs[0].Text, "tasks keep their ask") ||
-		msgs[1].Idx != 1 || !strings.Contains(msgs[1].Text, "src: https://github.com/x/sova/commit/dbc59f4") ||
+	if msgs[0].Idx != 0 || !strings.HasPrefix(msgs[0].Text, "otters sleep holding hands") ||
+		msgs[1].Idx != 1 || !strings.Contains(msgs[1].Text, "src: https://github.com/x/sova/commit/a1b2c3d") ||
 		!strings.Contains(msgs[1].Text, "how: seen · id: system:sova#0000000002000#00") || msgs[1].Role != "memory" {
 		t.Fatalf("messages out of time order or missing src/how: %+v", msgs[:2])
 	}
@@ -102,7 +102,7 @@ func TestLuaHTTPSovaMemory(t *testing.T) {
 	}
 
 	got, err := ad.Fetch(context.Background(), "person:U1")
-	if err != nil || len(got) != 1 || !strings.HasPrefix(got[0].Text, "prefers short posts") {
+	if err != nil || len(got) != 1 || !strings.HasPrefix(got[0].Text, "likes green apples") {
 		t.Fatalf("fetch = %+v, %v", got, err)
 	}
 }

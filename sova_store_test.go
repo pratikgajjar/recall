@@ -123,13 +123,13 @@ func localIndex(t *testing.T, text string) *Index {
 	return ix
 }
 
-const storedID = "01a2956d-cd5e-7fb1-ad8d-3b90f2ce9597"
+const storedID = "019f5c10-2b4d-7e63-9a18-c07d5e36b9f2"
 
 // find ranks Sova's pi hits and the local index's as one list, leaves out
 // the caller in both, and reaches inside a stored session with --in.
 func TestFindMergesSovasHits(t *testing.T) {
 	sova := newFakeSova(t)
-	sova.keep(t, storedID, piSession(storedID, "/work/web", "2026-12-20T21:48:52Z"),
+	sova.keep(t, storedID, piSession(storedID, "/work/web", "2026-12-20T21:40:00Z"),
 		piMsg("user", "the walrus deploy broke", "2026-12-20T21:49:00Z"),
 		piMsg("assistant", "walrus fixed with a retry", "2026-12-20T21:50:00Z"))
 	sova.keep(t, "caller", piSession("caller", "/work", "2026-12-20T22:00:00Z"), piMsg("user", "walrus walrus walrus", "2026-12-20T22:00:01Z"))
@@ -395,7 +395,7 @@ func TestStoreThatFailsAReadIsNotAGoneSession(t *testing.T) {
 	defer srv.Close()
 	t.Setenv("RECALL_SOVA_URL", srv.URL)
 	ix := localIndex(t, "walrus in codex")
-	const moved = "01a2956d-0000-7fb1-ad8d-3b90f2ce9597"
+	const moved = "019f5c10-0000-7e63-9a18-c07d5e36b9f2"
 	if err := ix.IngestBatch(context.Background(), "pi", []Session{{SourceID: moved, Title: "moved", StartedAt: 1, MsgCount: 1}},
 		[]Message{{SourceID: moved, Idx: 0, Role: "user", TS: 1, Text: "walrus in pi"}}); err != nil {
 		t.Fatal(err)
@@ -554,7 +554,7 @@ func TestFindWithUnconfiguredStoreErrorSaysSo(t *testing.T) {
 func TestShowReadsAStoredSession(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	sova := newFakeSova(t)
-	sova.keep(t, storedID, piSession(storedID, "/work/web", "2026-12-20T21:48:52Z"),
+	sova.keep(t, storedID, piSession(storedID, "/work/web", "2026-12-20T21:40:00Z"),
 		piMsg("user", "the walrus deploy broke", "2026-12-20T21:49:00Z"),
 		piMsg("assistant", "walrus fixed with a retry", "2026-12-20T21:50:00Z"))
 	t.Setenv("RECALL_SOVA_URL", sova.srv.URL)
@@ -625,7 +625,7 @@ func TestIndexLeavesPiToSova(t *testing.T) {
 func TestFindInsideASessionThatMovedToSova(t *testing.T) {
 	sova := newFakeSova(t)
 	t.Setenv("RECALL_SOVA_URL", sova.srv.URL)
-	head := piSession(storedID, "/work/web", "2026-12-20T21:48:52Z")
+	head := piSession(storedID, "/work/web", "2026-12-20T21:40:00Z")
 	old := piMsg("user", "the walrus deploy broke", "2026-12-20T21:49:00Z")
 	ix := localIndex(t, "nothing")
 	p := index.PiParser{Truncate: true}
