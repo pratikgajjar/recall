@@ -1368,6 +1368,9 @@ func (ix *Index) Search(query string, opts SearchOpts) ([]Hit, error) {
 
 // SearchContext is Search until ctx ends: SQLite then stops reading.
 func (ix *Index) SearchContext(ctx context.Context, query string, opts SearchOpts) ([]Hit, error) {
+	if opts.Before > 0 && opts.After >= opts.Before {
+		return nil, nil // nothing is said in such a window
+	}
 	if strings.TrimSpace(query) == "" {
 		return ix.recent(opts)
 	}
@@ -1662,10 +1665,9 @@ func withDays(ftsQuery string, opts SearchOpts) string {
 		for d := time.UnixMilli(opts.After).UTC().Truncate(24 * time.Hour); !d.After(last) && len(days) <= maxFilterDays; d = d.Add(24 * time.Hour) {
 			days = append(days, `"`+dayToken(d.UnixMilli())+`"`)
 		}
-		if len(days) == 0 {
-			return ftsQuery
-		}
-		if len(days) <= maxFilterDays {
+		// None when the window starts after tomorrow: the prefixes then leave
+		// out every day up to it.
+		if len(days) > 0 && len(days) <= maxFilterDays {
 			return "(" + ftsQuery + ") AND day : (" + strings.Join(days, " OR ") + ")"
 		}
 	}
@@ -1673,11 +1675,18 @@ func withDays(ftsQuery string, opts SearchOpts) string {
 	if opts.After > 0 {
 		days = append(days, daysBeyond(opts.After, '0', -1)...)
 	}
-	if opts.Before > 0 {
+	if opts.Before > 0 && opts.Before < year10000 {
 		days = append(days, daysBeyond(opts.Before, '9', 1)...)
+	}
+	if len(days) == 0 {
+		return ftsQuery
 	}
 	return "(" + ftsQuery + ") NOT day : (" + strings.Join(days, " OR ") + ")"
 }
+
+// year10000 is when dayToken gets a digit more, and d10000101 sorts before
+// d20261222. No day is left out as after a later bound.
+const year10000 = 253402300800000
 
 // daysBeyond is prefixes that match every day before ms's (to '0', step -1)
 // or after it (to '9', step 1): 20260315 is after 2027*, 202604* and 2026032*.
