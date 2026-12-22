@@ -1309,15 +1309,18 @@ func namedValue(name, v string) int {
 	if n < 0 {
 		n = min(len(rest), maxNamed)
 	}
-	if m := nextParam.FindStringIndex(rest[:n]); m != nil && kind != password {
-		n = m[0]
-	}
 	value := strings.TrimRight(rest[:n], ".*")
 	if !strings.Contains(value, "(") {
 		value = strings.TrimRight(value, ")")
 	}
 	if !strings.ContainsAny(value, "{[") { // the end of what holds it
 		value = strings.TrimRight(value, "}]")
+	}
+	fields := kind != password && strings.Contains(strings.TrimRight(value, "="), "=") && value[0] != '='
+	if fields { // an & before the = that ends base64 is part of it
+		if m := nextParam.FindStringIndex(value); m != nil {
+			value, n = value[:m[0]], m[0]
+		}
 	}
 	switch {
 	case !random(value) && (kind != password || len(value) < 6 || !strings.ContainsAny(value, "0123456789!@#%^&")),
@@ -1326,7 +1329,7 @@ func namedValue(name, v string) int {
 		call.MatchString(rest[:min(len(rest), n+1)]),                                // f(a, …
 		// Authorization: AWS4-HMAC-SHA256 Credential=…: a scheme, not a value.
 		strings.HasPrefix(value, "AWS4-HMAC"),
-		kind != password && spec(value):
+		fields && spec(value):
 		return 0
 	case n < maxNamed:
 		if kind == password && n < len(rest) && len(value) == n && strings.IndexByte(",;", rest[n]) >= 0 {
@@ -1350,7 +1353,7 @@ var (
 // stands before its first = is a name, not a credential run into the next one.
 func spec(v string) bool {
 	field, _, more := strings.Cut(strings.TrimRight(v, "="), "=")
-	return more && field != "" && !generated(field) &&
+	return more && !generated(field) && !uuid.MatchString(field) &&
 		!slices.ContainsFunc(notAlnum.Split(field, -1), func(w string) bool { return len(w) >= 16 && random(w) })
 }
 

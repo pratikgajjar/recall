@@ -290,6 +290,8 @@ func TestHiddenForms(t *testing.T) {
 		{"secret=" + made(78, caps, 20) + "=" + gh, made(78, caps, 20)}, {"token: " + pw[:12] + "=on", pw[:12]}, {"token=" + camel + ":OTHER_KEY=on", camel},
 		{"x --token " + pw + ";next", pw}, {"x --token " + pw + "|next", pw}, {"x --api-key " + pw + "," + gh, pw}, {"x --password " + pw + ">out", pw},
 		{"client_secret=" + pw + "&grant_type=code2", pw}, {"token=" + low + "&a=b&c=d", low},
+		{"client_secret=" + pw + "&K2mN4pQ7rS=", pw}, {"client_secret=" + pw + "&K2mN4pQ7rS=", "K2mN4pQ7rS"}, {"API_KEY=aB3dE6g&" + pw + "=", pw},
+		{"{API_KEY=aB3dE6g&" + pw + "=}", pw}, {"API_KEY==aB3dE6g&" + pw + "=", pw}, {"API_KEY=019f3a7c-5d18-7c42-8b6e-2f90d1c4a7e3=on", "019f3a7c-5d18-7c42-8b6e"},
 		{"Cookie: a=b; session=" + pw + "; theme=dark", pw}, {"curl -H 'Cookie: sid=" + made(31, hexa, 64) + "; x=1'", made(31, hexa, 64)},
 		{"Set-Cookie: connect.sid=" + pw + "; Path=/", pw},
 		{"https://" + pw + "@github.com/a/b", pw}, {"https://" + pw + ":x-oauth-basic@github.com/a/b", pw},
