@@ -70,7 +70,7 @@ index untouched, and turns off the local session store request (see Limits):
 
 ```bash
 git clone https://github.com/pratikgajjar/recall && cd recall
-python3 scripts/demo/corpus.py /tmp/recall-demo
+rm -rf /tmp/recall-demo && python3 scripts/demo/corpus.py /tmp/recall-demo
 ( export HOME=/tmp/recall-demo RECALL_SOVA_URL=off; unset RECALL_INDEX SOVA_URL
   recall plugin install claude
   recall index
@@ -104,8 +104,13 @@ Your dates, times and `--before` value differ: the demo history is dated
 relative to today and shown in your time zone. The ms timings depend on your
 machine. The hits, ids and their order are the same.
 
-One query found hits in pi, Claude Code and Codex. Then
-`recall show pi:d55c7672-c4c7-5f18-9158-6150809d66b4` prints that session.
+One query found hits in pi, Claude Code and Codex. To read the first one, in
+the same scratch home:
+
+```bash
+( export HOME=/tmp/recall-demo RECALL_SOVA_URL=off; unset RECALL_INDEX SOVA_URL
+  recall show pi:d55c7672-c4c7-5f18-9158-6150809d66b4 )
+```
 
 ## Use recall with an agent
 
@@ -440,8 +445,8 @@ makes any text source searchable.
 - **A local request.** For pi sessions, `recall find`, `show` and `open` also
   ask `http://127.0.0.1:7717`, where an external session store can serve the
   sessions it keeps. When nothing listens there, recall goes on without a
-  message. `RECALL_SOVA_URL=off` turns the request off. By default recall
-  sends nothing off the machine.
+  message. `RECALL_SOVA_URL` (or `SOVA_URL`) sets another address, and `off`
+  turns the request off. By default recall sends nothing off the machine.
 - **Platforms.** Release binaries are for macOS and Linux. Windows is not
   built or tested.
 - **Cursor Agent** transcripts have no timestamps, so recall uses the file
