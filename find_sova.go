@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"sort"
 	"strings"
 	"time"
@@ -71,7 +73,7 @@ func (s *searcher) Search(query string, opts SearchOpts) ([]Hit, error) {
 	if err != nil && opts.SessionID != "" && s.asksLocal(opts) {
 		return local, nil // a session on file, and no Sova: nothing is missing
 	}
-	if err != nil && !s.sova.Configured {
+	if err != nil && !s.sova.Configured && nothingListens(err) {
 		return local, nil // no store at the default URL: the usual case
 	}
 	if err != nil {
@@ -193,4 +195,12 @@ func leaveToSova(ctx context.Context, ix *Index) error {
 		}
 	}
 	return ix.SetMeta(metaLeftToSova, "1")
+}
+
+// nothingListens reports whether err is a failed connect: no store at that
+// address. A store that answers with an error (an old Sova without /search,
+// a 5xx) is worth a note even at the default URL: its sessions are missing.
+func nothingListens(err error) bool {
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial"
 }

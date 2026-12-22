@@ -186,6 +186,24 @@ func TestFindWithNoStoreIsSilent(t *testing.T) {
 	}
 }
 
+// A store at the default URL that answers with an error (an old Sova with
+// no /search) still gets its note: only a failed connect is silent.
+func TestFindWithUnconfiguredStoreErrorSaysSo(t *testing.T) {
+	t.Setenv("RECALL_SOVA_URL", "")
+	t.Setenv("SOVA_URL", "")
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	s := newSearcher(localIndex(t, "walrus in codex"))
+	s.sova.URL = srv.URL // stands in for the default URL
+	hits, err := s.Search("walrus", SearchOpts{Limit: 10})
+	if err != nil || len(hits) != 1 || hits[0].SessionID != "codex:cx1" {
+		t.Fatalf("hits = %+v, %v", hits, err)
+	}
+	if len(s.notes) != 1 || !strings.Contains(s.notes[0], "update Sova") {
+		t.Fatalf("notes = %v", s.notes)
+	}
+}
+
 // show reads a session Sova keeps from its store; recall's index never had
 // it.
 func TestShowReadsAStoredSession(t *testing.T) {
