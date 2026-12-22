@@ -69,8 +69,9 @@ Claude Code session) in a scratch home. The subshell keeps your own HOME and
 index untouched, and turns off the local session store request (see Limits):
 
 ```bash
-[ -d recall ] || git clone https://github.com/pratikgajjar/recall
-rm -rf /tmp/recall-demo && python3 recall/scripts/demo/corpus.py /tmp/recall-demo &&
+rm -rf /tmp/recall-demo
+curl -fsSL https://raw.githubusercontent.com/pratikgajjar/recall/v0.14.1/scripts/demo/corpus.py |
+  python3 - /tmp/recall-demo &&
 ( export HOME=/tmp/recall-demo RECALL_SOVA_URL=off; unset RECALL_INDEX SOVA_URL
   recall plugin install claude
   recall index
@@ -243,7 +244,7 @@ All filters apply. Row limits do not apply.
 | Tool | Files | Notes |
 |---|---|---|
 | pi | `~/.pi/agent/sessions/<cwd>/*.jsonl`, `~/.pi/agent/subagents/` | Append-only JSONL. recall reads only the new lines. |
-| Codex CLI | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` | Append-only JSONL. |
+| Codex CLI | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`, `~/.codex/archived_sessions/` | Append-only JSONL, and the `.jsonl.zst` files Codex compresses it to. |
 | Claude Code (plugin) | `~/.claude/projects/<cwd>/*.jsonl` | `recall plugin install claude`. |
 | Cursor (plugin) | `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb` | `recall plugin install cursor`. SQLite, opened read-only. |
 | Cursor Agent CLI (plugin) | `~/.cursor/projects/<slug>/agent-transcripts/<id>/<id>.jsonl` | `recall plugin install cursor-agent`. No timestamps in the file, so recall uses the file time. |
@@ -444,9 +445,12 @@ makes any text source searchable.
   Codex records no cost.
 - **A local request.** For pi sessions, `recall find`, `show` and `open` also
   ask `http://127.0.0.1:7717`, where an external session store can serve the
-  sessions it keeps. When nothing listens there, recall goes on without a
-  message. `RECALL_SOVA_URL` (or `SOVA_URL`) sets another address, and `off`
-  turns the request off. By default recall sends nothing off the machine.
+  sessions it keeps. When no store has ever answered there, recall goes on
+  without a message. When one that you set or used before does not answer,
+  `find` ends with a note that its sessions were not searched.
+  `RECALL_SOVA_URL` (or `SOVA_URL`) sets another address, and
+  `RECALL_SOVA_URL=off` turns the request off. By default recall sends nothing
+  off the machine.
 - **Platforms.** Release binaries are for macOS and Linux. Windows is not
   built or tested.
 - **Cursor Agent** transcripts have no timestamps, so recall uses the file
