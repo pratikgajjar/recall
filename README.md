@@ -69,8 +69,8 @@ Claude Code session) in a scratch home. The subshell keeps your own HOME and
 index untouched, and turns off the local session store request (see Limits):
 
 ```bash
-git clone https://github.com/pratikgajjar/recall && cd recall
-rm -rf /tmp/recall-demo && python3 scripts/demo/corpus.py /tmp/recall-demo
+[ -d recall ] || git clone https://github.com/pratikgajjar/recall
+rm -rf /tmp/recall-demo && python3 recall/scripts/demo/corpus.py /tmp/recall-demo &&
 ( export HOME=/tmp/recall-demo RECALL_SOVA_URL=off; unset RECALL_INDEX SOVA_URL
   recall plugin install claude
   recall index
