@@ -233,8 +233,12 @@ func (l *sessionLogs) saw(sid, path string) {
 }
 
 // leads reports whether the session's title and counts come from r rather than
-// from o: the log named after the session, then the one written last.
+// from o: of two copies of one log the longer, else the log named after the
+// session, then the one written last.
 func (r logRead) leads(o logRead) bool {
+	if logName(r.path) == logName(o.path) && len(r.msgs) != len(o.msgs) {
+		return len(r.msgs) > len(o.msgs)
+	}
 	named := func(l logRead) bool { return strings.Contains(filepath.Base(l.path), l.sess.SourceID) }
 	if named(r) != named(o) {
 		return named(r)

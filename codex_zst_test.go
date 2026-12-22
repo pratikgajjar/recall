@@ -434,7 +434,7 @@ func TestMovingAColdLogKeepsTheSession(t *testing.T) {
 // none that is on no log.
 func TestSharedSessionIsWhatAFullScanFinds(t *testing.T) {
 	seeds := 8 // CI's share; more to look further
-	if n, err := strconv.Atoi(os.Getenv("RECALL_PROP_ITER")); err == nil && n > 0 {
+	if n, err := strconv.Atoi(os.Getenv("RECALL_SHARED_ITER")); err == nil && n > 0 {
 		seeds = n
 	}
 	for _, kind := range []string{"go", "lua"} {
@@ -634,6 +634,37 @@ func TestCopyOfALogKeepsTheLongerOne(t *testing.T) {
 		for _, full := range []bool{false, false, true} {
 			if got := scan(full); got != "m0 m1 m2 m3 m4" {
 				t.Errorf("%s, full %v: %s", kind, full, got)
+			}
+		}
+	}
+}
+
+// The longer copy also gives the session its counts and times, whichever was
+// written last.
+func TestCopyOfALogLeadsByLength(t *testing.T) {
+	const name = "rollout-2026-05-01T10-00-00-s1.jsonl"
+	base := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	for _, age := range []time.Duration{-time.Hour, 0, time.Hour} {
+		long := logRead{path: "live/" + name, msgs: make([]Message, 3), st: fileState{MTime: base.UnixNano()}, sess: Session{SourceID: "s1"}}
+		short := logRead{path: "archived/" + name + ".zst", msgs: make([]Message, 2), st: fileState{MTime: base.Add(age).UnixNano()}, sess: Session{SourceID: "s1"}}
+		if !long.leads(short) || short.leads(long) {
+			t.Errorf("a copy written %v later leads the longer log", age)
+		}
+	}
+}
+
+// A .zst that Codex wrote again, longer, is read from its start: an offset
+// into one is not an offset into the other.
+func TestLongerZstIsReadWhole(t *testing.T) {
+	for _, kind := range []string{"go", "lua"} {
+		live, _, scan, _ := newSharedLogs(t, kind)
+		path := filepath.Join(live, "rollout-2026-05-01T10-00-00-s1.jsonl.zst")
+		for _, n := range []int{2, 40} {
+			if err := os.WriteFile(path, zstCompress(t, []byte(strings.Join(sharedLog(0, n, "m"), "\n")+"\n")), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if got := len(strings.Fields(scan(false))); got != n {
+				t.Errorf("%s: %d messages, want %d", kind, got, n)
 			}
 		}
 	}
