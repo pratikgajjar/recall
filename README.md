@@ -74,7 +74,7 @@ index untouched, and turns off the local session store request (see Limits):
 
 ```bash
 rm -rf /tmp/recall-demo /tmp/recall-corpus.py
-curl -fsSL -o /tmp/recall-corpus.py https://raw.githubusercontent.com/pratikgajjar/recall/v0.15.1/scripts/demo/corpus.py &&
+curl -fsSL -o /tmp/recall-corpus.py https://raw.githubusercontent.com/pratikgajjar/recall/main/scripts/demo/corpus.py &&
 python3 /tmp/recall-corpus.py /tmp/recall-demo &&
 ( export HOME=/tmp/recall-demo RECALL_SOVA_URL=off; unset RECALL_INDEX SOVA_URL
   recall plugin install claude
@@ -82,7 +82,7 @@ python3 /tmp/recall-corpus.py /tmp/recall-demo &&
   recall find "flaky checkout test" --limit 3 )
 ```
 
-Output (recall 0.15.1):
+Output:
 
 ```
 installed claude → /tmp/recall-demo/.recall/plugins/claude.lua
