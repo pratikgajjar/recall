@@ -7,16 +7,15 @@ import (
 	"io/fs"
 	"maps"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 )
 
 // Several logs can carry one session id: a reverted Codex thread keeps its old
-// log, and a subagent's log names its parent's session. A log read whole
-// replaces its session in the index, so it goes in with the session's other
-// logs on disk, in one batch, which ingest merges: what an incremental scan
-// leaves is what --full would. This holds however a log came to be read
+// log, and a Claude Code subagent's log names its parent's session. A log read
+// whole replaces its session in the index, so it goes in with the session's
+// other logs on disk, in one batch, which ingest merges: what an incremental
+// scan leaves is what --full would. This holds however a log came to be read
 // whole: new, compressed, archived, or moved while the scan runs.
 
 // logRead is one log read from its start.
@@ -140,6 +139,24 @@ func (l *sessionLogs) replace(path string) error {
 	return l.addOthers(sid)
 }
 
+// refile indexes the log at path, which the index holds as part of session old,
+// under its own id. Session old goes first, from its other logs: a scan that
+// stops in between has saved no state for path, and takes it up again.
+func (l *sessionLogs) refile(path, old string) error {
+	l.known[old] = slices.DeleteFunc(l.known[old], func(p string) bool { return p == path })
+	if !l.whole[old] {
+		if l.batch(old) != nil {
+			if err := l.be.flush(); err != nil {
+				return err
+			}
+		}
+		if err := l.addOthers(old); err != nil {
+			return err
+		}
+	}
+	return l.replace(path)
+}
+
 // finish indexes the sessions left for the end of the scan and flushes.
 func (l *sessionLogs) finish() error {
 	for _, sid := range slices.Sorted(maps.Keys(l.late)) {
@@ -239,7 +256,7 @@ func (r logRead) leads(o logRead) bool {
 	if logName(r.path) == logName(o.path) && len(r.msgs) != len(o.msgs) {
 		return len(r.msgs) > len(o.msgs)
 	}
-	named := func(l logRead) bool { return strings.Contains(filepath.Base(l.path), l.sess.SourceID) }
+	named := func(l logRead) bool { return nameHolds(l.path, l.sess.SourceID) }
 	if named(r) != named(o) {
 		return named(r)
 	}

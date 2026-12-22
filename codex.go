@@ -111,6 +111,11 @@ func (a *CodexAdapter) scanFile(ctx context.Context, path string, d fs.DirEntry,
 	size, mtime := st.Size(), st.ModTime().UnixNano()
 	prevSt, ok := logs.state(path)
 
+	// Up to v0.15.2 a fork's log was indexed under its parent's id, over the
+	// parent's messages.
+	if ok && prevSt.SID != "" && !prevSt.Own && !nameHolds(path, prevSt.SID) {
+		return logs.refile(path, prevSt.SID)
+	}
 	if ok && prevSt.Size == size && prevSt.MTime == mtime {
 		logs.next[path] = prevSt
 		return nil
@@ -124,11 +129,13 @@ func (a *CodexAdapter) scanFile(ctx context.Context, path string, d fs.DirEntry,
 			s := p.session(prevSt.SID)
 			s.Append = true
 			s.StartedAt, s.Project, s.Title = 0, "", ""
-			return logs.append(path, fileState{Size: size, MTime: mtime, Offset: p.endOffset, Idx: p.nextIdx, SID: prevSt.SID}, s, p.msgs)
+			return logs.append(path, fileState{Size: size, MTime: mtime, Offset: p.endOffset, Idx: p.nextIdx, SID: prevSt.SID, Own: prevSt.Own}, s, p.msgs)
 		}
 	}
 	return logs.replace(path)
 }
+
+func nameHolds(path, sid string) bool { return strings.Contains(logName(path), sid) }
 
 // readWhole reads a rollout from its start.
 func (a *CodexAdapter) readWhole(ctx context.Context, path string) (logRead, error) {
@@ -138,7 +145,7 @@ func (a *CodexAdapter) readWhole(ctx context.Context, path string) (logRead, err
 	}
 	p, err := a.parse(ctx, path, 0, 0, "", true)
 	r := logRead{path: path, sess: p.session(p.sessID), msgs: p.msgs,
-		st: fileState{Size: st.Size(), MTime: st.ModTime().UnixNano(), Offset: p.endOffset, Idx: p.nextIdx, SID: p.sessID}}
+		st: fileState{Size: st.Size(), MTime: st.ModTime().UnixNano(), Offset: p.endOffset, Idx: p.nextIdx, SID: p.sessID, Own: p.sessID != "" && !nameHolds(path, p.sessID)}}
 	if zstLog(path) {
 		r.st.Offset = 0 // an offset into the stream is not one into the file
 	}
@@ -208,7 +215,12 @@ func (a *CodexAdapter) parse(ctx context.Context, path string, startOffset int64
 		ts := index.ParseTime(ev.Timestamp)
 		switch ev.Type {
 		case "session_meta":
+			// The first header is the log's own. A fork's or subagent's log
+			// repeats its parent's after it, with the history it starts from.
 			if ev.Payload.ID != "" {
+				if res.sessID != "" && res.sessID != ev.Payload.ID {
+					return nil
+				}
 				res.sessID = ev.Payload.ID
 			}
 			if ev.Payload.CWD != "" {

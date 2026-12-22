@@ -14,6 +14,9 @@ type fileState struct {
 	Offset int64  `json:"o"`
 	Idx    int    `json:"i"`
 	SID    string `json:"d,omitempty"`
+	// Own says SID, which the log's name does not hold, is the log's own id.
+	// Codex states without it can hold the parent's; see scanFile in codex.go.
+	Own bool `json:"n,omitempty"`
 }
 
 func parseFileCkpt(s string) map[string]fileState {

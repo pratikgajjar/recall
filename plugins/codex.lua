@@ -41,7 +41,13 @@ return {
   line = function(line, st)
     local t = recall.get(line, "type")
     if t == "session_meta" then
-      st.id = recall.get(line, "payload.id") or st.id
+      -- The first header is the log's own. A fork's or subagent's log repeats
+      -- its parent's after it, with the history it starts from.
+      local id = recall.get(line, "payload.id")
+      if id and id ~= "" then
+        if st.id and st.id ~= id then return nil end
+        st.id = id
+      end
       st.project = recall.get(line, "payload.cwd") or st.project
       st.started_at = recall.time(recall.get(line, "payload.timestamp"), "rfc3339")
       return nil

@@ -349,7 +349,7 @@ func TestScanIndexesAMovingSessionOnce(t *testing.T) {
 }
 
 // Several logs can carry one session id: a reverted thread keeps its old log,
-// and a subagent's is indexed under its parent's id. Compressing or archiving
+// and a plugin can index a subagent's under its parent's id. Compressing or archiving
 // the one Codex is done with leaves the session as the index has it. Read as a
 // new log, it replaced the title and every message of the one in use.
 func TestMovingAColdLogKeepsTheSession(t *testing.T) {
@@ -783,5 +783,149 @@ func TestLuaZstKeepsTheFileID(t *testing.T) {
 	ss, _, _, err := luaAdapterFor(t, "plugins/claude.lua", root).Scan(context.Background(), "")
 	if err != nil || len(ss) != 1 || ss[0].SourceID != "abc-123" {
 		t.Fatalf("sessions = %+v, %v; want id abc-123", ss, err)
+	}
+}
+
+// forkedLogs writes a session and two forks of it, whose logs repeat the
+// parent's header and first message after their own header.
+func forkedLogs(t *testing.T, dir string) (parent, fork1, fork2 string) {
+	t.Helper()
+	const at = "2026-05-01T10:00:00Z"
+	parent = filepath.Join(dir, "rollout-2026-05-01T10-00-00-par.jsonl")
+	fork1 = filepath.Join(dir, "rollout-2026-05-01T09-00-00-fk1.jsonl") // listed before the parent
+	fork2 = filepath.Join(dir, "rollout-2026-05-01T11-00-00-fk2.jsonl")
+	writeLines(t, parent, codexMeta("par", "/work/parent", at),
+		codexMsg("user", "p0", at), codexMsg("user", "p1", at), codexMsg("user", "p2", at))
+	for _, id := range []string{"fk1", "fk2"} {
+		writeLines(t, map[string]string{"fk1": fork1, "fk2": fork2}[id], codexMeta(id, "/work/"+id, "2026-05-01T12:00:00Z"),
+			codexMeta("par", "/work/parent", at), codexMsg("user", "p0", at), codexMsg("user", id+"-1", "2026-05-01T12:00:01Z"))
+	}
+	return parent, fork1, fork2
+}
+
+// sessionTexts lists each session with its project, count and messages.
+func sessionTexts(t *testing.T, ix *Index) string {
+	t.Helper()
+	rows, err := ix.DB().Query(`SELECT source_id || ' ' || project || ' ' || msg_count || ': ' ||
+		(SELECT group_concat(text, ' ') FROM (SELECT text FROM messages_fts WHERE session_pk = s.id ORDER BY idx, text))
+		FROM sessions s ORDER BY source_id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, s)
+	}
+	return strings.Join(out, "\n")
+}
+
+const forkedWant = "fk1 /work/fk1 2: p0 fk1-1\nfk2 /work/fk2 2: p0 fk2-1\npar /work/parent 3: p0 p1 p2"
+
+// A fork's log is its own session, also when it grows.
+func TestCodexForkIsItsOwnSession(t *testing.T) {
+	for _, kind := range []string{"go", "lua"} {
+		root := t.TempDir()
+		_, fork1, _ := forkedLogs(t, root)
+		var ad StreamingAdapter = &CodexAdapter{Root: root}
+		if kind == "lua" {
+			ad = luaAdapterFor(t, "plugins/codex.lua", root)
+		}
+		ix, ckpt := newTestIndex(t), ""
+		scan := func() string {
+			if err := ad.ScanStream(context.Background(), ckpt, func(ss []Session, mm []Message, next string) error {
+				ckpt = next
+				return ix.IngestBatch(context.Background(), "codex", ss, mm)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			return sessionTexts(t, ix)
+		}
+		if got := scan(); got != forkedWant {
+			t.Errorf("%s:\n%s\nwant\n%s", kind, got, forkedWant)
+		}
+		// Grown by a header of the parent's again, as a second fork makes.
+		appendLines(t, fork1, codexMeta("par", "/work/parent", "2026-05-01T10:00:00Z"), codexMsg("user", "fk1-2", "2026-05-01T12:00:02Z"))
+		want := strings.Replace(forkedWant, "2: p0 fk1-1", "3: p0 fk1-1 fk1-2", 1)
+		if got := scan(); got != want {
+			t.Errorf("%s, grown:\n%s\nwant\n%s", kind, got, want)
+		}
+	}
+}
+
+// An index made up to v0.15.2 holds forks under the parent's id, over its
+// messages. The next scan gives each its own, once, though no log changed,
+// and also when a scan stops at any batch on the way.
+func TestCodexMisfiledForksAreRefiled(t *testing.T) {
+	stopped := errors.New("stopped")
+	for stopAt := 0; stopAt < 4; stopAt++ { // 0: runs to its end
+		root := t.TempDir()
+		parent, fork1, fork2 := forkedLogs(t, root)
+		ix := newTestIndex(t)
+		old := map[string]fileState{}
+		for _, p := range []string{parent, fork1, fork2} {
+			st, err := os.Stat(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			old[p] = fileState{Size: st.Size(), MTime: st.ModTime().UnixNano(), Offset: st.Size(), Idx: 2, SID: "par"}
+		}
+		ckpt := encodeFileCkpt(old)
+		if err := ix.IngestBatch(context.Background(), "codex", []Session{{Source: "codex", SourceID: "par", Project: "/work/parent", MsgCount: 2}},
+			[]Message{{SourceID: "par", Idx: 0, Role: "user", Text: "p0"}, {SourceID: "par", Idx: 1, Role: "user", Text: "fk2-1"}, {SourceID: "par", Idx: 2, Role: "user", Text: "p2"}}); err != nil {
+			t.Fatal(err)
+		}
+		sent, batches := 0, 0
+		scan := func(stop int) {
+			ad := &CodexAdapter{Root: root, batchSessions: 1}
+			sent, batches = 0, 0
+			err := ad.ScanStream(context.Background(), ckpt, func(ss []Session, mm []Message, next string) error {
+				if batches++; batches == stop {
+					return stopped
+				}
+				sent += len(mm)
+				ckpt = next
+				return ix.IngestBatch(context.Background(), "codex", ss, mm)
+			})
+			if err != nil && !errors.Is(err, stopped) {
+				t.Fatal(err)
+			}
+		}
+		if stopAt > 0 {
+			scan(stopAt)
+		}
+		scan(0)
+		if got := sessionTexts(t, ix); got != forkedWant {
+			t.Errorf("stopped at batch %d:\n%s\nwant\n%s", stopAt, got, forkedWant)
+		}
+		if scan(0); sent != 0 {
+			t.Errorf("stopped at batch %d: %d messages sent again", stopAt, sent)
+		}
+	}
+}
+
+// A log whose name holds another id than its header is not refiled each scan.
+func TestCodexLogNamedOtherwiseIsReadOnce(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "rollout-2026-05-01T10-00-00-other.jsonl")
+	writeLines(t, path, codexMeta("s1", "/w", "2026-05-01T10:00:00Z"), codexMsg("user", "m0", "2026-05-01T10:00:00Z"))
+	ad := &CodexAdapter{Root: root}
+	_, _, ckpt, err := ad.Scan(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i < 3; i++ {
+		appendLines(t, path, codexMsg("user", fmt.Sprint("m", i), "2026-05-01T10:00:00Z"))
+		for _, want := range []int{1, 0} {
+			_, mm, next, err := ad.Scan(context.Background(), ckpt)
+			if err != nil || len(mm) != want {
+				t.Fatalf("%d messages, %v; want %d", len(mm), err, want)
+			}
+			ckpt = next
+		}
 	}
 }
