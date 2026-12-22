@@ -232,6 +232,21 @@ func (s *searcher) down(err error) error {
 	return &storeDown{url: s.sova.URL, err: err}
 }
 
+// unreadStored is why a pi session on the index could not be read from its
+// file: it may have moved to a store that is down. Nil when the store answers
+// or none is expected, so the session is gone.
+func unreadStored(ctx context.Context, ix *Index, s *Session) error {
+	if s.Source != "pi" {
+		return nil
+	}
+	sr := newSearcher(ix)
+	_, err := sr.sova.stored(ctx, s.SourceID)
+	if down := sr.down(err); down != nil {
+		return fmt.Errorf("pi session %s has no file, and may be one Sova keeps: %w", s.SourceID, down)
+	}
+	return nil
+}
+
 // markSeen records that the store at the default URL answered. Best effort:
 // without the marker, find only says less when that store is down.
 func (s *searcher) markSeen() {

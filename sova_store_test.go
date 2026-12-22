@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -103,9 +104,15 @@ func (f *fakeSova) keep(t *testing.T, id string, lines ...string) {
 // localIndex is recall's own index holding a Codex session.
 func localIndex(t *testing.T, text string) *Index {
 	t.Helper()
-	// newSearcher keeps its marker beside the index: never the real one.
-	t.Setenv("RECALL_INDEX", filepath.Join(t.TempDir(), "index.sqlite"))
-	ix := newTestIndex(t)
+	// The commands open RECALL_INDEX, and newSearcher keeps its marker beside
+	// it: never the real one.
+	path := filepath.Join(t.TempDir(), "index.sqlite")
+	t.Setenv("RECALL_INDEX", path)
+	ix, err := index.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ix.Close() })
 	s := []Session{{Source: "codex", SourceID: "cx1", Title: "codex work", StartedAt: 1797700000000, MsgCount: 1}}
 	m := []Message{{SourceID: "cx1", Idx: 0, Role: "user", TS: 1797700000000, Text: text}}
 	if err := ix.IngestBatch(context.Background(), "codex", s, m); err != nil {
@@ -316,6 +323,54 @@ func TestSessionDotWithTheStoreDownNamesTheStore(t *testing.T) {
 	t.Setenv("RECALL_SOVA_URL", "off")
 	if _, err := resolveSessionID(ix, "."); err == nil || !strings.Contains(err.Error(), "recall index") {
 		t.Fatalf("no store: %v", err)
+	}
+}
+
+// A pi session recall indexed from its file, which then moved to the store:
+// with the store down, show, open and --context say so. They said "gone from
+// pi; clear it with recall index --full --prune", which drops it from find.
+func TestMovedSessionWithTheStoreDownIsNotGone(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if err := os.MkdirAll(filepath.Join(home, ".pi", "agent", "sessions"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SOVA_URL", "")
+	ix := localIndex(t, "walrus in codex")
+	if err := ix.IngestBatch(context.Background(), "pi", []Session{{SourceID: storedID, Title: "moved", StartedAt: 1, MsgCount: 1}},
+		[]Message{{SourceID: storedID, Idx: 0, Role: "user", TS: 1, Text: "walrus in pi"}}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, id := context.Background(), "pi:"+storedID
+	show := func() string {
+		err := printTranscriptTo(ctx, io.Discard, ix, id, false, transcriptOpts{})
+		if err == nil {
+			t.Fatal("show found it")
+		}
+		return err.Error()
+	}
+	for _, c := range []struct {
+		url  string
+		down bool
+	}{{"http://127.0.0.1:1", true}, {"off", false}} {
+		t.Setenv("RECALL_SOVA_URL", c.url)
+		open := runOpen([]string{"--print", id})
+		if open == nil {
+			t.Fatal("open found it")
+		}
+		for cmd, got := range map[string]string{"show": show(), "open": open.Error()} {
+			if strings.Contains(got, "Sova did not answer") != c.down || c.down && strings.Contains(got, "prune") {
+				t.Errorf("%s with store %s: %s", cmd, c.url, got)
+			}
+		}
+		var out bytes.Buffer
+		err := transcriptReader(ix)(ctx, &out, id, transcriptOpts{})
+		if c.down != (err == nil) || c.down != strings.Contains(out.String(), "not shown: ") {
+			t.Errorf("--context with store %s: %q, %v", c.url, out.String(), err)
+		}
+	}
+	if got := show(); !strings.Contains(got, "recall index --full --prune") {
+		t.Errorf("no store: %s", got)
 	}
 }
 
