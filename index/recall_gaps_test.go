@@ -2,6 +2,7 @@ package index
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -74,17 +75,29 @@ func TestOrTermsAndTimePhrases(t *testing.T) {
 	}
 }
 
-// The time window rides in the MATCH as day tokens; a window too wide to list
-// falls back to the exact `at` filter alone, and an undated message takes its
-// session's start.
+// The time window rides in the MATCH as day tokens, a window too wide to list
+// as the days outside it, and an undated message takes its session's start.
 func TestDayFilter(t *testing.T) {
 	now := time.Now()
 	q := withDays(`"x"`, SearchOpts{After: now.Add(-48 * time.Hour).UnixMilli()})
 	if !strings.HasPrefix(q, `("x") AND day : (`) || !strings.Contains(q, dayToken(now.UnixMilli())) {
 		t.Errorf("withDays = %q", q)
 	}
-	if q := withDays(`"x"`, SearchOpts{After: now.Add(-365 * 24 * time.Hour).UnixMilli()}); q != `"x"` {
-		t.Errorf("a year-wide window should not list days: %q", q)
+	if q := withDays(`"x"`, SearchOpts{After: now.Add(-365 * 24 * time.Hour).UnixMilli()}); !strings.HasPrefix(q, `("x") NOT day : (`) {
+		t.Errorf("a year-wide window should name the days outside it: %q", q)
+	}
+	// Those prefixes match each day on the far side of a bound, and no other.
+	for bound := time.Date(2023, 12, 20, 9, 0, 0, 0, time.UTC); bound.Year() < 2027; bound = bound.AddDate(0, 0, 17) {
+		before, after := daysBeyond(bound.UnixMilli(), '0', -1), daysBeyond(bound.UnixMilli(), '9', 1)
+		for d := time.Date(2019, 1, 1, 0, 0, 0, 0, time.UTC); d.Year() < 2032; d = d.AddDate(0, 0, 1) {
+			token := dayToken(d.UnixMilli())
+			in := func(prefixes []string) bool {
+				return slices.ContainsFunc(prefixes, func(p string) bool { return strings.HasPrefix(token, strings.Trim(p, `"*`)) })
+			}
+			if at := dayToken(bound.UnixMilli()); in(before) != (token < at) || in(after) != (token > at) {
+				t.Fatalf("%s against %s: before %v, after %v", token, at, in(before), in(after))
+			}
+		}
 	}
 	ix := newTestIndex(t)
 	sess := []Session{{Source: "memory", SourceID: "note", Title: "n", StartedAt: now.UnixMilli()}}

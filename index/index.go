@@ -1532,6 +1532,7 @@ WITH top AS MATERIALIZED (SELECT id, ` + place + ` AS place, rank FROM (` + matc
 	best := `
 WITH m AS MATERIALIZED (` + matches(rows+strings.ReplaceAll(said, "s.started_at", started)) + `),
 top AS MATERIALIZED (SELECT id, MIN(rank - ` + started + ` / 1.0e13) AS place, rank FROM m
+   WHERE EXISTS (SELECT 1 FROM sessions WHERE id = pk)
    GROUP BY one ORDER BY place, id DESC LIMIT ?)`
 	show := `
 SELECT id, source, source_id, project, title, started_at, idx, role, snippet, rank, at, head, tail, day FROM (
@@ -1561,7 +1562,9 @@ SELECT id, source, source_id, project, title, started_at, idx, role, snippet, ra
 ORDER BY (rank * 1.0) - (started_at / 1.0e13) ASC`
 	body := withDays(ftsQuery, opts)
 	look := func(top string, topArgs []any, size int) ([]Hit, ranked, error) {
-		args := slices.Concat([]any{body, opts.minRowid}, topArgs, []any{size, body}, saidArgs, []any{ftsQuery}, ofArgs)
+		// The rows are chosen by then: naming the days again would find them all
+		// again for each row.
+		args := slices.Concat([]any{body, opts.minRowid}, topArgs, []any{size, ftsQuery}, saidArgs, []any{ftsQuery}, ofArgs)
 		res, err := ix.db.QueryContext(ctx, top+show, args...)
 		if err != nil {
 			return nil, ranked{}, err
@@ -1637,34 +1640,56 @@ func dayToken(ms int64) string {
 	return "d" + time.UnixMilli(ms).UTC().Format("20060102")
 }
 
-// maxFilterDays caps how many days a time window may name in the MATCH.
-// Wider windows filter on `at` alone; they keep most of the index anyway.
+// maxFilterDays caps how many days a time window may name in the MATCH. A
+// wider one names the days outside it, as prefixes.
 const maxFilterDays = 62
 
-// withDays narrows an FTS query to the days a time window covers, so FTS5
-// skips everything outside it before reading a row. The exact bounds still
-// apply on `at`; this is the coarse cut that makes them cheap.
+// withDays narrows an FTS query to the days of a time window, so FTS5 skips
+// the rest before a row is read or ranked. A row with no time has no day: a
+// window that names what is outside keeps it, for its session's start to
+// decide. The exact bounds still apply on `at`.
 func withDays(ftsQuery string, opts SearchOpts) string {
-	if opts.After <= 0 {
+	if opts.After <= 0 && opts.Before <= 0 {
 		return ftsQuery
 	}
 	end := opts.Before
 	if end <= 0 {
 		end = time.Now().Add(24 * time.Hour).UnixMilli()
 	}
-	first := time.UnixMilli(opts.After).UTC().Truncate(24 * time.Hour)
-	last := time.UnixMilli(end).UTC()
 	var days []string
-	for d := first; !d.After(last); d = d.Add(24 * time.Hour) {
-		if len(days) == maxFilterDays {
+	if opts.After > 0 {
+		last := time.UnixMilli(end).UTC()
+		for d := time.UnixMilli(opts.After).UTC().Truncate(24 * time.Hour); !d.After(last) && len(days) <= maxFilterDays; d = d.Add(24 * time.Hour) {
+			days = append(days, `"`+dayToken(d.UnixMilli())+`"`)
+		}
+		if len(days) == 0 {
 			return ftsQuery
 		}
-		days = append(days, `"`+dayToken(d.UnixMilli())+`"`)
+		if len(days) <= maxFilterDays {
+			return "(" + ftsQuery + ") AND day : (" + strings.Join(days, " OR ") + ")"
+		}
 	}
-	if len(days) == 0 {
-		return ftsQuery
+	days = nil
+	if opts.After > 0 {
+		days = append(days, daysBeyond(opts.After, '0', -1)...)
 	}
-	return "(" + ftsQuery + ") AND day : (" + strings.Join(days, " OR ") + ")"
+	if opts.Before > 0 {
+		days = append(days, daysBeyond(opts.Before, '9', 1)...)
+	}
+	return "(" + ftsQuery + ") NOT day : (" + strings.Join(days, " OR ") + ")"
+}
+
+// daysBeyond is prefixes that match every day before ms's (to '0', step -1)
+// or after it (to '9', step 1): 20260315 is after 2027*, 202604* and 2026032*.
+func daysBeyond(ms int64, to byte, step int) (prefixes []string) {
+	day := dayToken(ms)
+	for i := 1; i < len(day); i++ {
+		for c := day[i]; c != to; {
+			c = byte(int(c) + step)
+			prefixes = append(prefixes, `"`+day[:i]+string(c)+`"*`)
+		}
+	}
+	return prefixes
 }
 
 // msgTimeSQL is a matched row's own time, falling back to its session's start
