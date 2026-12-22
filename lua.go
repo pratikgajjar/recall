@@ -1019,7 +1019,7 @@ func runPluginInstall(args []string) error {
 // plugin goes. Claude Code and Cursor are plugins (recall plugin install
 // claude|cursor|cursor-agent); their Go adapters remain as the reference
 // those plugins' parity tests check.
-var builtinSources = map[string]bool{"codex": true, "pi": true}
+var builtinSources = map[string]bool{"codex": true, "codex-archived": true, "pi": true}
 
 // runPluginRemove uninstalls a plugin and forgets what it indexed: with the
 // plugin gone no scan proves its documents gone, so prune never would. It
