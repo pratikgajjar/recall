@@ -1118,10 +1118,7 @@ func runPluginTest(args []string) error {
 			fmt.Printf("  … and %d more\n", len(msgs)-12)
 			break
 		}
-		t := m.Text
-		if len(t) > 100 {
-			t = t[:100]
-		}
+		t := index.ClipUTF8(m.Text, 100)
 		fmt.Printf("  [%d] %-9s %s\n", m.Idx, m.Role, strings.ReplaceAll(t, "\n", " "))
 	}
 	return nil

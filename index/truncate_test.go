@@ -1,6 +1,7 @@
 package index
 
 import (
+	"strings"
 	"testing"
 	"unicode/utf8"
 )
@@ -30,6 +31,39 @@ func TestTruncatePreservesUTF8(t *testing.T) {
 	} {
 		if got := Truncate(c.s, c.n); got != c.want {
 			t.Fatalf("Truncate(%q, %d) = %q, want %q", c.s, c.n, got, c.want)
+		}
+	}
+}
+
+// recall show clips every tool body at --tool-chars bytes: a long line with no
+// late newline was cut mid-character.
+func TestClipToolBodyPreservesUTF8(t *testing.T) {
+	body := strings.Repeat("磁盘清理方案", 200)
+	for limit := 598; limit <= 603; limit++ {
+		if got := clipToolBody(body, limit); !utf8.ValidString(got) {
+			t.Fatalf("limit %d: invalid UTF-8", limit)
+		}
+	}
+}
+
+func TestClipUTF8(t *testing.T) {
+	for _, c := range []struct {
+		s    string
+		n    int
+		want string
+	}{
+		{"磁盘", 6, "磁盘"},
+		{"磁盘", 5, "磁"},
+		{"磁盘", 3, "磁"},
+		{"磁盘", 2, ""},
+		{"a😀", 4, "a"},
+		{"hello", 3, "hel"},
+		{"hello", 0, ""},
+		// Not UTF-8: cut at n instead of walking back to nothing.
+		{strings.Repeat("\x80", 1000), 400, strings.Repeat("\x80", 400)},
+	} {
+		if got := ClipUTF8(c.s, c.n); got != c.want {
+			t.Errorf("ClipUTF8(%q, %d) = %q, want %q", c.s, c.n, got, c.want)
 		}
 	}
 }
