@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -418,21 +419,66 @@ func TestSnippet(t *testing.T) {
 	}
 }
 
-// No text takes long: 60 KB dense with what each pattern starts on.
+// No text takes long: 60 KB dense with what each pattern starts on. What a
+// second of work is depends on the machine (a busy CI runner takes twice as
+// long as a free one), so a text over 6 s fails on what the machine does not
+// change: it took more than 15 times the median text of this run, or one call
+// grew more than 8 times for 4 times the text (linear is 4, quadratic 16).
 func TestLinear(t *testing.T) {
-	for _, unit := range []string{"a:", "a=", "token:a:", "a-", "a.a.", "x=y=", `\"k\":`, "%41", "ghp_a", "sk-ant-a-", "xoxb-", "xoxb-1",
-		"AKIA ", "://a:", "-----BEGIN PRIVATE KEY-----", "basic a ", "--token ", "aGVsbG8gd29ybGQg", made(50, b64, 64) + "\n", "word ", "'+'", "\n", "eyJ", "-u a:", "\x1b[0m", "«", "a/", "password=\"", "cookie: a=", "cookie=", "cookie:a=", "password=a;b", "?key=", `{"password":1`, `\n` + made(50, b64, 76), "a <b> token: " + made(55, alnum, 20) + " ", "curl -b ", "mysql -p", "login a password ", "name: a\nvalue:", "Cookie: a1=b2;", `{"a":[`, `"a",`, "<a>", "password:\n", "eyJ.", `\\/`, `\\\\\\\\`, `password:\\n`, `\\u2265`} {
-		text := strings.Repeat(unit, 60_000/len(unit))
+	units := []string{"a:", "a=", "token:a:", "a-", "a.a.", "x=y=", `\"k\":`, "%41", "ghp_a", "sk-ant-a-", "xoxb-", "xoxb-1",
+		"AKIA ", "://a:", "-----BEGIN PRIVATE KEY-----", "basic a ", "--token ", "aGVsbG8gd29ybGQg", made(50, b64, 64) + "\n", "word ", "'+'", "\n", "eyJ", "-u a:", "\x1b[0m", "«", "a/", "password=\"", "cookie: a=", "cookie=", "cookie:a=", "password=a;b", "?key=", `{"password":1`, `\n` + made(50, b64, 76), "a <b> token: " + made(55, alnum, 20) + " ", "curl -b ", "mysql -p", "login a password ", "name: a\nvalue:", "Cookie: a1=b2;", `{"a":[`, `"a",`, "<a>", "password:\n", "eyJ.", `\\/`, `\\\\\\\\`, `password:\\n`, `\\u2265`}
+	calls := []struct {
+		name string
+		do   func(text string)
+	}{
+		{"Text", func(text string) { Text(text, "<masked>") }},
+		{"Value cookie", func(text string) { Value("cookie", text, "<masked>") }},
+		{"Value password", func(text string) { Value("password", text, "<masked>") }},
+		{"JSON", func(text string) { JSON([]byte(`{"a":[`+text), "<masked>") }},
+		{"Snippet", func(text string) { Snippet("…word «a» b…", text, "<masked>", true) }},
+	}
+	timed := func(call int, unit string, n int) time.Duration {
+		text := strings.Repeat(unit, n/len(unit))
 		start := time.Now()
-		Text(text, "<masked>")
-		Value("cookie", text, "<masked>")
-		Value("password", text, "<masked>")
-		JSON([]byte(`{"a":[`+text), "<masked>")
-		Snippet("…word «a» b…", text, "<masked>", true)
-		if took := time.Since(start); took > 6*time.Second {
-			t.Errorf("60 KB of %q took %v", unit, took)
-		} else {
-			t.Logf("%q %v", unit, took)
+		calls[call].do(text)
+		return time.Since(start)
+	}
+	took := make([]time.Duration, len(units))
+	each := make([][]time.Duration, len(units))
+	for u, unit := range units {
+		for c := range calls {
+			d := timed(c, unit, 60_000)
+			each[u] = append(each[u], d)
+			took[u] += d
+		}
+		t.Logf("%q %v", unit, took[u])
+		if took[u] > 2*time.Minute {
+			t.Fatalf("60 KB of %q took %v", unit, took[u]) // before go test's own timeout, which names no text
+		}
+	}
+	sorted := slices.Clone(took)
+	slices.Sort(sorted)
+	median := sorted[len(sorted)/2]
+	for u, unit := range units {
+		if took[u] <= 6*time.Second {
+			continue
+		}
+		if took[u] > 15*median {
+			t.Errorf("60 KB of %q took %v, the median text %v", unit, took[u], median)
+			continue
+		}
+		for c, call := range calls {
+			if each[u][c] < took[u]/10 {
+				continue // too short to compare, and not what is slow
+			}
+			// The best of two each: a pause elsewhere only adds time.
+			part := min(timed(c, unit, 15_000), timed(c, unit, 15_000))
+			whole := min(each[u][c], timed(c, unit, 60_000))
+			if whole > 8*part {
+				t.Errorf("%s: 60 KB of %q took %v, 15 KB %v", call.name, unit, whole, part)
+			} else {
+				t.Logf("%s: 60 KB of %q took %v, 15 KB %v", call.name, unit, whole, part)
+			}
 		}
 	}
 }
