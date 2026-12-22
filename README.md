@@ -65,13 +65,13 @@ around each hit.
 ### Try it on a demo history
 
 This runs on a synthetic history (three pi sessions, two Codex sessions, one
-Claude Code session) in a scratch home. The subshell keeps your own HOME, so
-your history and index are not touched:
+Claude Code session) in a scratch home. The subshell keeps your own HOME and
+index untouched, and turns off the local session store request (see Limits):
 
 ```bash
 git clone https://github.com/pratikgajjar/recall && cd recall
 python3 scripts/demo/corpus.py /tmp/recall-demo
-( export HOME=/tmp/recall-demo
+( export HOME=/tmp/recall-demo RECALL_SOVA_URL=off; unset RECALL_INDEX SOVA_URL
   recall plugin install claude
   recall index
   recall find "flaky checkout test" --limit 3 )
@@ -416,7 +416,7 @@ project's README (December 2026), not from our own tests.
 
 | | recall | [cass](https://github.com/Dicklesworthstone/coding_agent_session_search) | [ah](https://github.com/nihen/ah) | An agent's own resume search |
 |---|---|---|---|---|
-| Sources | pi and Codex; Claude Code, Cursor, Cursor Agent and Obsidian through bundled plugins | 35 coding agents | 12 coding agents | That agent only |
+| Sources | pi and Codex; Claude Code, Cursor, Cursor Agent and Obsidian through bundled plugins | 35 agents | 12 agents | That agent only |
 | Search | BM25 over a SQLite FTS5 index that reads only new lines | Lexical; semantic too once you download a model | Regex over the session files on each query, no index | Varies |
 | Your own data | Any source, through a sandboxed Lua plugin | Built-in connectors | A custom agent that reuses a built-in parser | No |
 | Interface | CLI, agent skill, pi extension that indexes after each turn | TUI, CLI, JSON mode for agents | CLI with JSON output, fzf picker, resume, MCP server | The agent's UI |
@@ -440,7 +440,8 @@ makes any text source searchable.
 - **A local request.** For pi sessions, `recall find`, `show` and `open` also
   ask `http://127.0.0.1:7717`, where an external session store can serve the
   sessions it keeps. When nothing listens there, recall goes on without a
-  message. By default it sends nothing off the machine.
+  message. `RECALL_SOVA_URL=off` turns the request off. By default recall
+  sends nothing off the machine.
 - **Platforms.** Release binaries are for macOS and Linux. Windows is not
   built or tested.
 - **Cursor Agent** transcripts have no timestamps, so recall uses the file
