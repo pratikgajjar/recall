@@ -2,9 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/pratikgajjar/recall/index"
@@ -68,11 +71,10 @@ func (s *searcher) Search(query string, opts SearchOpts) ([]Hit, error) {
 		return local, nil
 	}
 	res, err := s.sova.search(context.Background(), query, opts)
-	if err != nil && opts.SessionID != "" && s.asksLocal(opts) {
-		return local, nil // a session on file, and no Sova: nothing is missing
-	}
 	if err != nil {
-		s.note("// pi sessions Sova keeps were not searched: Sova did not answer at %s (%v)", s.sova.URL, err)
+		if down := s.down(err); down != nil {
+			s.note("// pi sessions Sova keeps were not searched: %v; RECALL_SOVA_URL=off stops asking", down)
+		}
 		return local, nil
 	}
 	if b := res.Building; b != nil {
@@ -137,8 +139,13 @@ func lookupSession(ix *Index, id string) (*Session, error) {
 		sid, ok = id, true
 	}
 	if ok {
-		if st := newSovaStore(); st.stored(context.Background(), sid) {
+		s := newSearcher(ix)
+		kept, sErr := s.sova.stored(context.Background(), sid)
+		if kept {
 			return &Session{Source: "pi", SourceID: sid}, nil
+		}
+		if down := s.down(sErr); down != nil {
+			return nil, fmt.Errorf("%v\nIt may also be one Sova keeps: %w", err, down)
 		}
 	}
 	return nil, err
@@ -190,4 +197,69 @@ func leaveToSova(ctx context.Context, ix *Index) error {
 		}
 	}
 	return ix.SetMeta(metaLeftToSova, "1")
+}
+
+// metaStoreKeeps marks an index that saw pi sessions a store keeps (files
+// renamed .jsonl.stored): this machine has a store, configured or not.
+const metaStoreKeeps = "store_keeps_pi"
+
+// storeExpected reports whether this machine has a session store: one named
+// in the env, one that answered at the default URL before, or stored sessions
+// seen while indexing. The env alone misses Sova's users, whose CLI uses the
+// default URL; the sova CLI on PATH is no sign either, since a laptop has it
+// to reach a store on another machine.
+func (s *searcher) storeExpected() bool {
+	if s.sova.Configured || s.ix.GetMeta(metaStoreKeeps) != "" {
+		return true
+	}
+	_, err := os.Stat(s.sova.seen)
+	return err == nil
+}
+
+// down is a failed request to the store as one worth telling the user, or nil
+// when nothing listens at the default URL and no store is expected there: the
+// usual case.
+func (s *searcher) down(err error) error {
+	if err == nil || nothingListens(err) && !s.storeExpected() {
+		return nil
+	}
+	return &storeDown{url: s.sova.URL, err: err}
+}
+
+// unreadStored is why a pi session on the index could be read neither from a
+// file nor from the store: err, the failed read, says why the store did not
+// give it, else the store is asked. Nil when the store does not keep it, or
+// none is expected: then the session is gone.
+func unreadStored(ctx context.Context, ix *Index, s *Session, err error) error {
+	if s.Source != "pi" {
+		return nil
+	}
+	sr := newSearcher(ix)
+	var kept bool
+	if nf := (*noFile)(nil); errors.As(err, &nf) {
+		err = nf.err
+	} else {
+		kept, err = sr.sova.stored(ctx, s.SourceID)
+	}
+	if kept {
+		err = errors.New("it keeps the session, and the read failed: try again")
+	}
+	if down := sr.down(err); down != nil {
+		return fmt.Errorf("pi session %s has no file, and may be one Sova keeps: %w", s.SourceID, down)
+	}
+	return nil
+}
+
+// nothingListens reports whether err is a connect that found no store at that
+// address: refused, or not allowed or routed at all (an agent's sandbox with
+// no network). A store that answers with an error (an old Sova without
+// /search, a 5xx), or is slow to connect, is worth a note: its sessions are
+// missing.
+func nothingListens(err error) bool {
+	for _, e := range []error{syscall.ECONNREFUSED, syscall.ENETUNREACH, syscall.EHOSTUNREACH, syscall.EAFNOSUPPORT, syscall.EPERM, syscall.EACCES} {
+		if errors.Is(err, e) {
+			return true
+		}
+	}
+	return false
 }

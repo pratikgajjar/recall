@@ -27,6 +27,9 @@ type PiAdapter struct {
 	// Skip is a directory under the roots not to index: the copies an
 	// older Sova wrote of its stored sessions.
 	Skip string
+	// sawStored is set when a walk passes a .jsonl.stored file: a session
+	// store keeps this machine's pi sessions, so find must say when it is down.
+	sawStored bool
 	// batchSessions caps sessions per ingest batch (0 = default). Test-only.
 	batchSessions int
 }
@@ -50,6 +53,9 @@ func (a *PiAdapter) walk(fn func(path string, d fs.DirEntry) error) error {
 		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 			if err == nil && d.IsDir() && a.Skip != "" && path == a.Skip {
 				return filepath.SkipDir
+			}
+			if err == nil && !d.IsDir() && strings.HasSuffix(d.Name(), ".jsonl.stored") {
+				a.sawStored = true
 			}
 			if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".jsonl") {
 				return nil
@@ -156,14 +162,20 @@ func (a *PiAdapter) Fetch(ctx context.Context, sourceID string) ([]Message, erro
 // FetchSession reads a session whole, with what its entries say about it.
 func (a *PiAdapter) FetchSession(ctx context.Context, sourceID string) (Session, []Message, error) {
 	// A session Sova keeps is current only on its store.
+	var storeErr error
 	if a.Store != nil {
 		r := &storeReader{ctx: ctx, s: a.Store, session: sourceID}
-		if res, err := a.parseFrom(ctx, r, 0, 0, sourceID, false); err == nil && r.stored {
+		res, err := a.parseFrom(ctx, r, 0, 0, sourceID, false)
+		if err == nil && r.stored {
 			return res.session(sourceID), res.msgs, nil
 		}
+		storeErr = err
 	}
 	found := a.find(sourceID)
 	if found == "" {
+		if storeErr != nil {
+			return Session{}, nil, &noFile{session: sourceID, err: storeErr}
+		}
 		return Session{}, nil, fmt.Errorf("pi session %s not found", sourceID)
 	}
 	res, err := a.parse(ctx, found, 0, 0, sourceID, false)
@@ -173,7 +185,7 @@ func (a *PiAdapter) FetchSession(ctx context.Context, sourceID string) (Session,
 // OpenURL is how to resume the session: `sova open <id>` for one Sova keeps,
 // which pi resumes on the store, else its file.
 func (a *PiAdapter) OpenURL(sourceID string) string {
-	if a.Store.stored(context.Background(), sourceID) {
+	if ok, _ := a.Store.stored(context.Background(), sourceID); ok {
 		return "sova open " + sourceID
 	}
 	return a.find(sourceID)

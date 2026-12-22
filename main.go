@@ -586,6 +586,9 @@ func runIndex(args []string) error {
 				scanErr = emit(sessions, msgs, next)
 			}
 		}
+		if pa, ok := ad.(*PiAdapter); ok && pa.sawStored {
+			_ = ix.SetMeta(metaStoreKeeps, "1")
+		}
 		if scanErr != nil {
 			if ctx.Err() != nil {
 				fmt.Printf("\r\033[K")
@@ -783,6 +786,9 @@ func resolveSessionID(ix *Index, id string) (string, error) {
 	}
 	id = "pi:" + piID
 	if _, err := lookupSession(ix, id); err != nil {
+		if down := (*storeDown)(nil); errors.As(err, &down) {
+			return id, nil // it may be there: find searches the index and says so
+		}
 		return "", fmt.Errorf("current Pi session %s is not indexed — run `recall index` (or pass an explicit session ID): %w", id, err)
 	}
 	return id, nil
@@ -997,6 +1003,7 @@ func printTranscriptTo(ctx context.Context, w io.Writer, ix *Index, id string, a
 		return fmt.Errorf("no adapter for source %q", s.Source)
 	}
 	var msgs []Message
+	stored := s
 	if pa, ok := ad.(*PiAdapter); ok && s.Title == "" && s.StartedAt == 0 {
 		// A session Sova keeps: what it is comes from its entries.
 		var whole Session
@@ -1006,11 +1013,14 @@ func printTranscriptTo(ctx context.Context, w io.Writer, ix *Index, id string, a
 		msgs, err = ad.Fetch(ctx, s.SourceID)
 	}
 	if err != nil {
+		if down := unreadStored(ctx, ix, stored, err); down != nil {
+			return down // never "prune it": the store has it
+		}
 		// Read handles are query_only, so this path cannot prune. Point at the
 		// command that can: nothing else removes a session whose source file was
 		// deleted, so those rows stay searchable and cost a wasted read forever.
 		if ad.Available() && strings.Contains(err.Error(), "not found") {
-			return fmt.Errorf("%w (gone from %s; clear it with `recall index --full --prune`)", err, s.Source)
+			return fmt.Errorf("%w (gone from %s; clear it with `recall index --full --prune`)", err, stored.Source)
 		}
 		return err
 	}
@@ -1037,7 +1047,13 @@ func printTranscriptTo(ctx context.Context, w io.Writer, ix *Index, id string, a
 // transcriptReader renders a session of ix from the source that wrote it.
 func transcriptReader(ix *Index) func(context.Context, io.Writer, string, transcriptOpts) error {
 	return func(ctx context.Context, w io.Writer, id string, opts transcriptOpts) error {
-		return printTranscriptTo(ctx, w, ix, id, false, opts)
+		err := printTranscriptTo(ctx, w, ix, id, false, opts)
+		if down := (*storeDown)(nil); errors.As(err, &down) {
+			// One hit in a store that is down does not hide the others.
+			fmt.Fprintf(w, "// not shown: %v\n", err)
+			return nil
+		}
+		return err
 	}
 }
 
@@ -1075,6 +1091,9 @@ func runOpen(args []string) error {
 	}
 	target := ad.OpenURL(s.SourceID)
 	if target == "" {
+		if down := unreadStored(context.Background(), ix, s, nil); down != nil {
+			return down
+		}
 		return fmt.Errorf("source %q does not support deep-link open", s.Source)
 	}
 	if *dryRun {

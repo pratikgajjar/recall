@@ -54,6 +54,7 @@ func TestSessionDotUsesPiIdentityNotNewestInCWD(t *testing.T) {
 }
 
 func TestSessionDotFailsClosed(t *testing.T) {
+	t.Setenv("RECALL_SOVA_URL", "off") // not the store of the shell that runs the test
 	path := filepath.Join(t.TempDir(), "index.sqlite")
 	t.Setenv("RECALL_INDEX", path)
 	ix, err := index.Open(path)
