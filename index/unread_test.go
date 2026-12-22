@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 // A search in one session, or one project, reads no other session's rows: on a
@@ -102,5 +103,39 @@ func TestASearchReadsPastAPoolItCannotShow(t *testing.T) {
 	add(ix, 1000, "s", day, "x", "continue")
 	if hits, err := ix.Search("continue", SearchOpts{Project: "/p"}); err != nil || len(hits) != 30 || hits[0].SessionID < "pi:s760" {
 		t.Errorf("%d hits, %v, first %+v; want the newest of the equals", len(hits), err, hits[:min(1, len(hits))])
+	}
+}
+
+// A window that can hold nothing is answered without a row read, and a bound
+// past year 9999 leaves nothing out. The rows are gone in the first half.
+func TestAnEmptyWindowReadsNoRow(t *testing.T) {
+	now := time.Now()
+	in := func(d time.Duration) int64 { return now.Add(d).UnixMilli() }
+	ix := newTestIndex(t)
+	if err := ix.IngestBatch(t.Context(), "pi", []Session{{Source: "pi", SourceID: "s", Title: "x", StartedAt: in(-time.Hour), EndedAt: in(0), MsgCount: 1}},
+		[]Message{{SourceID: "s", Role: "user", TS: in(-time.Minute), Text: "a common word"}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, before := range []int64{year10000 - 1, year10000, 9 * year10000} {
+		for _, after := range []int64{0, in(-time.Hour), in(-300 * 24 * time.Hour)} {
+			if hits, err := ix.Search("common", SearchOpts{After: after, Before: before}); err != nil || len(hits) != 1 {
+				t.Errorf("after %d, before %d: %d hits, %v; want 1", after, before, len(hits), err)
+			}
+		}
+	}
+	if _, err := ix.db.Exec(`DELETE FROM messages_fts_content`); err != nil {
+		t.Fatal(err)
+	}
+	for name, o := range map[string]SearchOpts{
+		"reversed":        {After: in(0), Before: in(-2 * time.Hour)},
+		"of no length":    {After: in(-time.Minute), Before: in(-time.Minute)},
+		"after next week": {After: in(7 * 24 * time.Hour)},
+	} {
+		if hits, err := ix.Search("common", o); err != nil || len(hits) != 0 {
+			t.Errorf("%s: %d hits, %v; want none and no row read", name, len(hits), err)
+		}
+	}
+	if _, err := ix.Search("common", SearchOpts{After: in(-time.Hour)}); err == nil {
+		t.Error("the row can still be read, so this proves nothing")
 	}
 }
