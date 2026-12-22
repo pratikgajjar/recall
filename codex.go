@@ -75,8 +75,12 @@ func (a *CodexAdapter) Scan(ctx context.Context, prev string) ([]Session, []Mess
 
 func (a *CodexAdapter) ScanStream(ctx context.Context, prev string, emit EmitFunc) error {
 	prevMap := parseFileCkpt(prev)
-	dropMisfiled(prevMap)
-	nextMap := map[string]fileState{}
+	if _, ok := prevMap[ownIDs]; !ok {
+		if err := a.dropMisfiled(ctx, prevMap); err != nil {
+			return err
+		}
+	}
+	nextMap := map[string]fileState{ownIDs: {}}
 	be := newBatchEmitter(emit, func() string { return encodeFileCkpt(nextMap) }, a.batchSessions)
 
 	logs := newSessionLogs(be, prevMap, nextMap, func(path string) (logRead, error) { return a.readWhole(ctx, path) })
@@ -126,24 +130,74 @@ func (a *CodexAdapter) scanFile(ctx context.Context, path string, d fs.DirEntry,
 			s := p.session(prevSt.SID)
 			s.Append = true
 			s.StartedAt, s.Project, s.Title = 0, "", ""
-			return logs.append(path, fileState{Size: size, MTime: mtime, Offset: p.endOffset, Idx: p.nextIdx, SID: prevSt.SID, Own: prevSt.Own}, s, p.msgs)
+			return logs.append(path, fileState{Size: size, MTime: mtime, Offset: p.endOffset, Idx: p.nextIdx, SID: prevSt.SID}, s, p.msgs)
 		}
 	}
 	return logs.replace(path)
 }
 
-// dropMisfiled forgets the state of every log of a session that holds a fork's
-// log. Up to v0.15.2 one was indexed under its parent's id, over the parent's
-// messages. With no state they are all read whole, wherever they are now, and
-// a scan that stops or cannot read one leaves it to the next.
-func dropMisfiled(prev map[string]fileState) {
+// ownIDs, a key no path can be, marks a checkpoint made since dropMisfiled ran.
+// An older recall, which can misfile a log again, writes one without it.
+const ownIDs = "own-ids"
+
+// dropMisfiled forgets the state of every log of a session that can hold a
+// fork's messages. Up to v0.15.2 a fork's log was indexed under its parent's
+// id. The fork's own state shows that, but it can be missing: v0.15.1 and older
+// forgot an archived or compressed log, no version keeps a damaged one's, and
+// a stopped scan loses those it did not reach. So the headers of the logs on
+// disk count too: each after the first names a session the log was filed under.
+func (a *CodexAdapter) dropMisfiled(ctx context.Context, prev map[string]fileState) error {
 	bad := map[string]bool{}
 	for p, st := range prev {
-		if st.SID != "" && !st.Own && !nameHolds(p, st.SID) {
+		if st.SID != "" && !nameHolds(p, st.SID) {
 			bad[st.SID] = true
 		}
 	}
+	if len(prev) > 0 {
+		if err := a.walk(func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return ctx.Err()
+			}
+			if _, ok := codexLogName(d.Name()); ok {
+				for _, id := range repeatedHeaders(ctx, path) {
+					bad[id] = true
+				}
+			}
+			return ctx.Err()
+		}); err != nil {
+			return err
+		}
+	}
 	maps.DeleteFunc(prev, func(_ string, st fileState) bool { return bad[st.SID] })
+	return nil
+}
+
+// repeatedHeaders lists the ids, but the log's own, in the headers a log holds
+// before its first message.
+func repeatedHeaders(ctx context.Context, path string) []string {
+	src, done, err := openLog(path, 0)
+	if err != nil {
+		return nil
+	}
+	defer done()
+	own, ids := "", []string(nil)
+	_, _ = scanLines(ctx, src, func(line []byte) error {
+		var ev CodexEvent
+		if JSONUnmarshal(line, &ev) != nil {
+			return nil
+		}
+		switch id := ev.Payload.ID; {
+		case ev.Type == "response_item":
+			return io.EOF
+		case ev.Type != "session_meta" || id == "" || id == own:
+		case own == "":
+			own = id
+		default:
+			ids = append(ids, id)
+		}
+		return nil
+	})
+	return ids
 }
 
 func nameHolds(path, sid string) bool { return strings.Contains(logName(path), sid) }
@@ -156,7 +210,7 @@ func (a *CodexAdapter) readWhole(ctx context.Context, path string) (logRead, err
 	}
 	p, err := a.parse(ctx, path, 0, 0, "", true)
 	r := logRead{path: path, sess: p.session(p.sessID), msgs: p.msgs,
-		st: fileState{Size: st.Size(), MTime: st.ModTime().UnixNano(), Offset: p.endOffset, Idx: p.nextIdx, SID: p.sessID, Own: p.sessID != "" && !nameHolds(path, p.sessID)}}
+		st: fileState{Size: st.Size(), MTime: st.ModTime().UnixNano(), Offset: p.endOffset, Idx: p.nextIdx, SID: p.sessID}}
 	if zstLog(path) {
 		r.st.Offset = 0 // an offset into the stream is not one into the file
 	}

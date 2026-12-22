@@ -861,7 +861,8 @@ func TestCodexForkIsItsOwnSession(t *testing.T) {
 // An index made up to v0.15.2 holds forks under the parent's id, over its
 // messages. The next scan gives each its own, once, though no log changed: also
 // when Codex moved a log in between, when the scan stops at any batch on the
-// way, and when it cannot read the parent.
+// way, when it cannot read the parent, and when the last scan forgot the forks,
+// as one stopped early does, and v0.15.1 when they are compressed or archived.
 func TestCodexMisfiledForksGetTheirOwn(t *testing.T) {
 	stopped := errors.New("stopped")
 	const gone = "par /work/parent 3: p0 p1 p2"
@@ -905,7 +906,11 @@ func TestCodexMisfiledForksGetTheirOwn(t *testing.T) {
 		}, forkedWant},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			for stopAt := range 7 { // 0: runs to its end
+			for n := range 14 {
+				stopAt, forgot := n%7, n >= 7 // stopAt 0: runs to its end
+				if forgot && c.want == gone {
+					break // nothing is left that names the parent
+				}
 				live, archived := t.TempDir(), t.TempDir()
 				parent, fork1, fork2 := forkedLogs(t, live)
 				ix, old := newTestIndex(t), map[string]fileState{}
@@ -914,7 +919,9 @@ func TestCodexMisfiledForksGetTheirOwn(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					old[p] = fileState{Size: st.Size(), MTime: st.ModTime().UnixNano(), Offset: st.Size(), Idx: 2, SID: "par"}
+					if p == parent || !forgot {
+						old[p] = fileState{Size: st.Size(), MTime: st.ModTime().UnixNano(), Offset: st.Size(), Idx: 2, SID: "par"}
+					}
 				}
 				ckpt := encodeFileCkpt(old)
 				if err := ix.IngestBatch(context.Background(), "codex", []Session{{Source: "codex", SourceID: "par", Project: "/work/parent", MsgCount: 2}},
@@ -954,13 +961,43 @@ func TestCodexMisfiledForksGetTheirOwn(t *testing.T) {
 				scan(0)
 				want := strings.Replace(c.want, "par ", news+"par ", 1)
 				if got := sessionTexts(t, ix); got != want {
-					t.Errorf("stopped at batch %d:\n%s\nwant\n%s", stopAt, got, want)
+					t.Errorf("forgot %v, stopped at batch %d:\n%s\nwant\n%s", forgot, stopAt, got, want)
 				}
 				if scan(0); sent != 0 {
-					t.Errorf("stopped at batch %d: %d messages sent again", stopAt, sent)
+					t.Errorf("forgot %v, stopped at batch %d: %d messages sent again", forgot, stopAt, sent)
 				}
 			}
 		})
+	}
+}
+
+// A damaged .zst keeps no state, so only its headers show that it is a fork.
+func TestCodexDamagedForkFreesItsParent(t *testing.T) {
+	root := t.TempDir()
+	parent, fork1, fork2 := forkedLogs(t, root)
+	lines := []string{codexMeta("fk2", "/work/fk2", "2026-05-01T12:00:00Z"), codexMeta("par", "/work/parent", "2026-05-01T10:00:00Z")}
+	rng := rand.New(rand.NewPCG(1, 2))
+	for range 20000 { // several zstd blocks: the first ones decode
+		lines = append(lines, codexMsg("user", fmt.Sprintf("%x", rng.Uint64()), "2026-05-01T12:00:01Z"))
+	}
+	z := zstCompress(t, []byte(strings.Join(lines, "\n")+"\n"))
+	if err := errors.Join(os.Remove(fork1), os.Remove(fork2), os.WriteFile(fork2+".zst", z[:len(z)/2], 0o644)); err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ckpt := encodeFileCkpt(map[string]fileState{parent: {Size: st.Size(), MTime: st.ModTime().UnixNano(), Offset: st.Size(), Idx: 3, SID: "par"}})
+	_, msgs, _, err := (&CodexAdapter{Root: root}).Scan(context.Background(), ckpt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(msgsFor(msgs, "par")); got != 3 {
+		t.Errorf("%d of the parent's messages read again, want 3", got)
+	}
+	if len(msgsFor(msgs, "fk2")) == 0 {
+		t.Error("nothing of the damaged fork read")
 	}
 }
 
@@ -977,7 +1014,9 @@ func TestCodexManyMisfiledForksAreReadOnce(t *testing.T) {
 		}
 		old[p] = fileState{Size: st.Size(), MTime: st.ModTime().UnixNano(), Offset: st.Size(), Idx: 1, SID: "par"}
 	}
-	dropMisfiled(old)
+	if err := (&CodexAdapter{Root: root}).dropMisfiled(context.Background(), old); err != nil {
+		t.Fatal(err)
+	}
 	reads, next := 0, map[string]fileState{}
 	ad := &CodexAdapter{Root: root}
 	be := newBatchEmitter(func([]Session, []Message, string) error { return nil }, func() string { return "" }, 0)
