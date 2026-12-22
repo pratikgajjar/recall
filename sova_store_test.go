@@ -263,6 +263,37 @@ func TestFindInAMovedSessionSaysWhenTheStoreIsDown(t *testing.T) {
 	}
 }
 
+// A store that answers with an error is there, so its note comes with --in a
+// session on file too, once however many searches fail.
+func TestFindNotesAStoreErrorOnceWithIn(t *testing.T) {
+	t.Setenv("RECALL_SOVA_URL", "")
+	t.Setenv("SOVA_URL", "")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "broken", 500) }))
+	defer srv.Close()
+	ix := localIndex(t, "walrus in codex")
+	if err := ix.IngestBatch(context.Background(), "pi", []Session{{SourceID: storedID, Title: "on file", StartedAt: 1, MsgCount: 1}},
+		[]Message{{SourceID: storedID, Idx: 0, Role: "user", TS: 1, Text: "walrus in pi"}}); err != nil {
+		t.Fatal(err)
+	}
+	s := newSearcher(ix)
+	s.sova.URL = srv.URL
+	hits, err := s.Search("walrus", SearchOpts{Limit: 10, SessionID: "pi:" + storedID})
+	if err != nil || len(hits) != 1 || len(s.notes) != 1 {
+		t.Fatalf("hits = %+v, notes = %v, %v; want one of each", hits, s.notes, err)
+	}
+	srv.Close() // now refused: the URL in the error names the query
+	s = newSearcher(ix)
+	s.sova.URL, s.sova.Configured = srv.URL, true
+	for _, q := range []string{"walrus", "other"} {
+		if _, err := s.Search(q, SearchOpts{Limit: 10}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(s.notes) != 1 {
+		t.Fatalf("notes = %v, want one", s.notes)
+	}
+}
+
 func TestNothingListens(t *testing.T) {
 	wrap := func(e error) error {
 		return &url.Error{Op: "Get", URL: "x", Err: &net.OpError{Op: "dial", Err: os.NewSyscallError("connect", e)}}

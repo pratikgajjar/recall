@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -76,12 +77,15 @@ func (s *searcher) Search(query string, opts SearchOpts) ([]Hit, error) {
 		return local, nil
 	}
 	res, err := s.sova.search(context.Background(), query, opts)
-	if err != nil && !s.storeExpected() && (nothingListens(err) || opts.SessionID != "" && s.asksLocal(opts)) {
-		// No store at the default URL, the usual case; or a session on file
-		// and no sign of a store it could have moved to.
-		return local, nil
+	if err != nil && !s.storeExpected() && nothingListens(err) {
+		return local, nil // no store at the default URL: the usual case
 	}
 	if err != nil {
+		// Without the request's URL, which holds the query: a second search
+		// (printOutsideFilter) then says the same note, once.
+		if ue := (*url.Error)(nil); errors.As(err, &ue) {
+			err = ue.Err
+		}
 		s.note("// pi sessions Sova keeps were not searched: Sova did not answer at %s (%v); RECALL_SOVA_URL=off stops asking", s.sova.URL, err)
 		return local, nil
 	}
