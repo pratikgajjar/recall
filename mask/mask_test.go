@@ -187,6 +187,17 @@ func TestEncodedAndSplit(t *testing.T) {
 		"curl user spaced":      {`curl -u "Bob Smith:` + pw + `" x`, pw},
 		"curl user short flags": {"curl -sSu bob:" + pw + " x", pw},
 		"curl user tab":         {"curl\t-u\tbob:" + pw + "\tx", pw},
+		"curl user digits":      {`curl -u "12345:` + pw + `" x; curl -u 12345:` + pw + ` x`, pw},
+		"curl user digits 2":    {`-u '12345:` + pw + `' -u12345:` + pw + ` --user "12345:` + pw + `"`, pw},
+		"one dash user":         {"x -user admin:" + pw, pw},
+		"curl user long name":   {"curl -u " + strings.Repeat("a.", 200) + ":" + pw + " x", pw},
+		"curl user next line":   {"curl https://x \\\n  -sSu bob:" + pw + " \\\n -u \\\n bob:" + pw + " -u \\\r\n bob:" + pw, pw},
+		"curl by other names":   {"curl.exe -sSu bob:" + pw + "\n$CURL -sSu bob:" + pw + "\ncurl\t-sSu bob:" + pw, pw},
+		"curl user glued":       {`curl -sSubob:` + pw + ` -sSUbob:` + pw + ` -Ubob:` + pw + ` -ubob:` + pw, pw},
+		"curl list":             {`["curl","-sSu","bob:` + pw + `"] ["curl","-ubob:` + pw + `"] ["curl","-Ubob:` + pw + `"] ["curl","-sSubob:` + pw + `"]`, pw},
+		"curl list on lines":    {"[\n \"curl\",\n \"-sSu\",\n \"bob:" + pw + "\"\n]", pw},
+		"curl user quote ends":  {`curl -u "bob:"'` + pw + `' -u 'bob:'` + pw + ` -u $'bob:` + pw + `' '-u' 'bob:` + pw + `'`, pw},
+		"curl user odd names":   {`curl -u "o'brien:` + pw + `" -u Bob\ Smith:` + pw + ` --proxy-u bob:` + pw, pw},
 		"curl user first":       {"-u bob:" + pw, pw},
 		"curl user code":        {"`-u bob:" + pw + "`, (-u bob:" + pw + ")", pw},
 		"curl user list":        {`["curl", "-u", "bob:` + pw + `"]`, pw},
@@ -356,7 +367,7 @@ func TestStays(t *testing.T) {
 		"~/ambitious/mem-zero/mirror/control-plane-go/internal/fleet/config/config.go:595",
 		"-----BEGIN PRIVATE KEY----- is how a key starts",
 		"@container style(--user-bg:#a1b2c3d4) {}", ":root{ --user-bg:#a1b2c3d4 }", "`--user-data-dir=/tmp/a1:b2c3d4e5`",
-		`docker run --user "1000:1000abcd12" x`, `docker run -u "$(id -u)":"$(id -g)" x`, `git commit -u "fix the bug: abc12345 is gone"`,
+		`docker run --user 1000:1000abcd12 x`, `{"a":["git","push","-u","origin"],"sha":"abc12345x"}`, `{"a":"-u x","b":"Zq7abc12"}`, "date -u +T%H:%M:%S9abc", `docker run -u "$(id -u)":"$(id -g)" x`, `git commit -u "fix the bug: abc12345 is gone"`,
 		"menu bob:abc12345x, tar -xu bob:abc12345x, -webkit-user-select:abc12345x",
 		"docker run -u $(id -u):$(id -g) x; date -u +%Y%m%d-%H:%M:%S2",
 		"a{-webkit-user-select:none;-moz-user-select:a1b2c3d4e5}",
@@ -400,7 +411,7 @@ func TestJSON(t *testing.T) {
 	if !strings.Contains(string(got), `"n":12345678901234567`) || !strings.Contains(string(got), made(41, hexa, 40)) {
 		t.Fatalf("changed what is no secret: %s", got)
 	}
-	args := `{"args":["-sS","-u","bob:` + pw + `","--password","` + pw + `","-n","bob:abc12345x"]}`
+	args := `{"args":["-sS","-u","bob:` + pw + `","--password","` + pw + `","-n","bob:abc12345x"],"b":["/usr/bin/curl","-sSu","bob:` + pw + `","-ubob:` + pw + `","-Ubob:` + pw + `","-sSubob:` + pw + `","--user","Bob Smith:` + pw + `","-u","12345:` + pw + `"],"c":["ssh","-Lubob:abc12345x"]}`
 	if got, want := string(JSON([]byte(args), "<masked>")), strings.ReplaceAll(args, pw, "<masked>"); got != want {
 		t.Errorf("%s, want %s", got, want)
 	}
@@ -443,7 +454,7 @@ func TestSnippet(t *testing.T) {
 // No text takes long: 60 KB dense with what each pattern starts on.
 func TestLinear(t *testing.T) {
 	for _, unit := range []string{"a:", "a=", "token:a:", "a-", "a.a.", "x=y=", `\"k\":`, "%41", "ghp_a", "sk-ant-a-", "xoxb-", "xoxb-1",
-		"AKIA ", "://a:", "-----BEGIN PRIVATE KEY-----", "basic a ", "--token ", "aGVsbG8gd29ybGQg", made(50, b64, 64) + "\n", "word ", "'+'", "\n", "eyJ", "-u a:", "\x1b[0m", "«", "a/", "password=\"", "cookie: a=", "cookie=", "cookie:a=", "password=a;b", "?key=", `{"password":1`, `\n` + made(50, b64, 76), "a <b> token: " + made(55, alnum, 20) + " ", "curl -b ", "mysql -p", "login a password ", "name: a\nvalue:", "Cookie: a1=b2;", `{"a":[`, `"a",`, "<a>", "password:\n", "eyJ.", `\\/`, `\\\\\\\\`, `password:\\n`, `\\u2265`} {
+		"AKIA ", "://a:", "-----BEGIN PRIVATE KEY-----", "basic a ", "--token ", "aGVsbG8gd29ybGQg", made(50, b64, 64) + "\n", "word ", "'+'", "\n", "eyJ", "-u a:", "(-u=a:", ",-u=a:", "{-u=a:{", "|--user=a:", "(-u=", "\"-u\",", "curl -sSu ", "-u \"a ", "--proxy-u", "-sSu", "\x1b[0m", "«", "a/", "password=\"", "cookie: a=", "cookie=", "cookie:a=", "password=a;b", "?key=", `{"password":1`, `\n` + made(50, b64, 76), "a <b> token: " + made(55, alnum, 20) + " ", "curl -b ", "mysql -p", "login a password ", "name: a\nvalue:", "Cookie: a1=b2;", `{"a":[`, `"a",`, "<a>", "password:\n", "eyJ.", `\\/`, `\\\\\\\\`, `password:\\n`, `\\u2265`} {
 		text := strings.Repeat(unit, 60_000/len(unit))
 		start := time.Now()
 		Text(text, "<masked>")

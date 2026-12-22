@@ -69,10 +69,11 @@ func JSON(raw []byte, with string) []byte {
 	at, name := 0, ""
 	// in holds the open brackets: an array's elements all go by its name, and
 	// {"name": "DB_PASSWORD", "value": …} names one field in another.
-	// An argument after a flag, ["-u", "bob:…"], reads as on a command line.
+	// An argument after a flag, or to curl, reads as on its command line.
 	type bracket struct {
 		array             bool
 		name, label, flag string
+		curl              bool
 	}
 	in := []bracket{{}}
 	for i := 0; i < len(raw); {
@@ -133,9 +134,19 @@ func JSON(raw []byte, with string) []byte {
 				masked = Value(top.label, s, with)
 			default:
 				masked = Value(name, s, with)
-				if top.flag != "" && masked == s {
-					if line, ok := strings.CutPrefix(Text(top.flag+s, with), top.flag); ok {
-						masked = line
+				before := ""
+				if top.curl {
+					before = `"curl", `
+				}
+				if top.flag != "" {
+					before += `"` + top.flag + `", `
+				}
+				for _, line := range [][2]string{{before + `"`, `"`}, {top.flag + " ", ""}} {
+					if before == "" || masked != s {
+						break
+					}
+					if v, ok := strings.CutPrefix(Text(line[0]+s+line[1], with), line[0]); ok {
+						masked = strings.TrimSuffix(v, line[1])
 					}
 				}
 			}
@@ -148,9 +159,10 @@ func JSON(raw []byte, with string) []byte {
 				at = end
 			}
 		}
-		if top.flag = ""; top.array && strings.HasPrefix(s, "-") && len(s) < 40 {
-			top.flag = s + " "
+		if top.flag = ""; top.array && flagName.MatchString(s) {
+			top.flag = s
 		}
+		top.curl = top.curl || top.array && len(s) < 200 && strings.HasSuffix(strings.TrimSuffix(s, ".exe"), "curl")
 		if isKey {
 			name = s
 		} else if strings.EqualFold(name, "name") || strings.EqualFold(name, "key") {
@@ -349,98 +361,125 @@ func at(re *regexp.Regexp, s string) (span, bool) {
 	return f, true
 }
 
-// curlFlag says the u at s[i] belongs to a flag that takes user:password (-u,
-// -U, --user, --proxy-user, and curl's -sSu), and where its value starts.
-func curlFlag(s string, i int) (int, bool) {
-	opens := func(at int) bool { return at == 0 || strings.IndexByte(" \t\r\n\"'`([{;,|&", s[at-1]) >= 0 }
-	ends := func(at int) bool { return at < len(s) && strings.IndexByte(" \t=\"'", s[at]) >= 0 }
-	if strings.HasPrefix(s[i:], "user") && ends(i+4) {
-		for _, dash := range []string{"--", "--proxy-"} {
-			if strings.HasSuffix(s[:i], dash) && opens(i-len(dash)) {
-				return i + 4, true
-			}
+// userFlag reads the u at s[i] as part of a flag that takes user:password
+// (-u, -U, --user, --proxy-user, or curl's cluster -sSu): where its value
+// starts, or 0, and whether curl is on its command.
+func userFlag(s string, i int) (value int, curl bool) {
+	dash, end := i, i+1 // the flag is s[dash:end]
+	switch {
+	case strings.HasSuffix(s[:i], "--proxy-"): // curl takes --proxy-u for it
+		dash = i - len("--proxy-")
+		for end < len(s) && end-i < 4 && s[end] == "user"[end-i] {
+			end++
 		}
+	case strings.HasPrefix(s[i:], "user") && strings.HasSuffix(s[:i], "-"):
+		dash, end = i-1, i+4
+		if strings.HasSuffix(s[:dash], "-") {
+			dash--
+		}
+	default: // the flags before it take no value
+		for dash > 0 && i-dash < 24 && strings.IndexByte("#012346aBfgGiIjJklLMnNOpqRsSvVZ", s[dash-1]) >= 0 {
+			dash--
+		}
+		if dash--; dash < 0 || s[dash] != '-' {
+			return 0, false
+		}
+	}
+	if dash > 0 && strings.IndexByte(" \t\r\n\"'`([{;,|&", s[dash-1]) < 0 {
 		return 0, false
 	}
-	at := i
-	for at > 0 && i-at < 8 && isWord(rune(s[at-1])) {
-		at--
-	}
-	if at == 0 || s[at-1] != '-' || !opens(at-1) {
-		return 0, false
-	}
-	if at == i { // -ubob:password too, after a space
-		return i + 1, ends(i+1) || i > 1 && s[i-2] == ' '
-	}
-	line := s[max(0, at-500):at]
-	line = line[strings.LastIndexByte(line, '\n')+1:]
-	return i + 1, ends(i+1) && strings.Contains(line, "curl ")
-}
-
-// curlPassword is the password in the user:password at s[at:], quoted, half
-// quoted ("$USER":password) or the next item of a list ("-u", "bob:password").
-func curlPassword(s string, at int) (from, to int) {
-	const quotes = "\"'"
-	skip := func(set string) {
-		for at < len(s) && strings.IndexByte(set, s[at]) >= 0 {
-			at++
-		}
-	}
-	quote := func() (q byte) {
-		if at < len(s) && strings.IndexByte(quotes, s[at]) >= 0 {
-			q = s[at]
-			at++
-		}
-		return q
-	}
-	skip(" \t=")
-	q := quote()
-	if q != 0 {
-		open := at
-		if skip(" \t"); at < len(s) && s[at] == ',' {
-			at++
-			skip(" \t\r\n")
-			q = quote()
-		} else {
-			at = open
-		}
-	}
-	user, spaced := at, false
-	for ; ; at++ {
-		if at >= len(s) || at-user > 200 || s[at] == '\n' {
-			return 0, 0
-		}
-		if s[at] == ':' {
+	quoted := dash > 0 && strings.IndexByte("\"'", s[dash-1]) >= 0
+	line := s[max(0, dash-500):dash]
+	for at := len(line); !quoted && at > 0; { // the command, over its continued lines
+		if at = strings.LastIndexByte(line[:at], '\n'); at >= 0 && !strings.HasSuffix(strings.TrimSuffix(line[:at], "\r"), `\`) {
+			line = line[at+1:]
 			break
 		}
-		if s[at] == ' ' || s[at] == '\t' {
-			if spaced = true; q == 0 {
-				return 0, 0
-			}
+	}
+	curl = strings.Contains(line, "curl") || strings.Contains(line, "CURL")
+	if dash+1 < i && s[dash+1] != '-' && !curl {
+		return 0, false
+	}
+	if end >= len(s) {
+		return 0, false
+	}
+	if quoted && s[end] == s[dash-1] { // "-u", "bob:…" or '-u' 'bob:…'
+		end++
+		for end < len(s) && strings.IndexByte(", \t\r\n", s[end]) >= 0 {
+			end++
 		}
-		if strings.IndexByte(quotes, s[at]) >= 0 {
-			if s[at] != q || at+1 >= len(s) || s[at+1] != ':' {
+		return end, curl
+	}
+	if strings.IndexByte(" \t=\"'", s[end]) < 0 && (end != i+1 || !curl && (dash == 0 || s[dash-1] != ' ' || dash+1 != i)) {
+		return 0, false // -ubob:password is curl's
+	}
+	return end + len(blank.FindString(s[end:min(len(s), end+100)])), curl
+}
+
+var flagName = regexp.MustCompile(`^-[\w-]{1,40}$`)
+
+// blank is what parts a flag from its value: a line may go on after a \.
+var blank = regexp.MustCompile(`^(?:[ \t=]|\\\r?\n)*`)
+
+// userPassword is the password in the user:password at s[at:], a shell word:
+// quoted, or in part ("$USER":password, 'bob:'password).
+func userPassword(s string, at int, curl bool) (from, to int) {
+	const quotes = "\"'"
+	limit := min(len(s), at+window)
+	isQuote := func(i int) bool { return i < limit && strings.IndexByte(quotes, s[i]) >= 0 }
+	if at < limit && s[at] == '$' && isQuote(at+1) { // $'bob:…'
+		at++
+	}
+	var q byte
+	if isQuote(at) {
+		q = s[at]
+		at++
+	}
+	user, quoted, spaced := at, q != 0, false
+word:
+	for ; ; at++ {
+		if at >= limit || s[at] == '\n' {
+			return 0, 0
+		}
+		switch c := s[at]; {
+		case c == ':':
+			break word
+		case c == ' ' || c == '\t':
+			if q == 0 {
 				return 0, 0
 			}
+			spaced = true
+		case c == '\\' && q == 0 && at+1 < limit && s[at+1] == ' ': // Bob\ Smith
+			at++
+		case isQuote(at) && c == q && at+1 < limit && s[at+1] == ':':
 			q, spaced = 0, false
+		case isQuote(at) && (q == 0 || c == q || at+1 >= limit || !isWord(rune(s[at-1])) || !isWord(rune(s[at+1]))): // o'brien
+			return 0, 0
 		}
 	}
 	name := s[user:at]
-	if strings.HasPrefix(name, "+%") || name != "" && strings.Trim(name, "0123456789") == "" {
-		return 0, 0 // date -u +%H:%M, docker run -u 1000:1000
+	if strings.HasPrefix(name, "+") && strings.Contains(name, "%") {
+		return 0, 0 // date -u +%H:%M
+	}
+	if name != "" && !quoted && !curl && strings.Trim(name, "0123456789") == "" && strings.IndexByte(" =", s[user-1]) >= 0 {
+		return 0, 0 // docker run -u 1000:1000
 	}
 	at++
-	if q == 0 {
-		quote()
+	if isQuote(at) && s[at] == q { // 'bob:'password
+		q = 0
+		at++
 	}
-	n := strings.IndexAny(s[at:], " \t\r\n"+quotes)
-	if n < 0 {
-		n = len(s) - at
+	if q == 0 && isQuote(at) {
+		at++
 	}
-	if spaced && (at+n >= len(s) || s[at+n] != q) {
+	to = limit
+	if n := strings.IndexAny(s[at:limit], " \t\r\n"+quotes); n >= 0 {
+		to = at + n
+	}
+	if spaced && (to >= len(s) || s[to] != q) {
 		return 0, 0 // a sentence
 	}
-	return at, at + n
+	return at, to
 }
 
 func tokenByte(c byte) bool { return isWord(rune(c)) || strings.IndexByte("_-.+/=%", c) >= 0 }
@@ -516,8 +555,10 @@ var escape = regexp.MustCompile(`\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})`)
 
 func unescape(e string) string {
 	switch e[1] {
-	case 'n', 'r':
+	case 'n':
 		return "\n"
+	case 'r':
+		return "\r"
 	case 't', 'b', 'f':
 		return " "
 	case 'u':
@@ -751,12 +792,10 @@ func strong(s string, depth int) []span {
 	}
 	for _, lit := range []string{"u", "U"} {
 		each(s, lit, func(i int) int {
-			at, ok := curlFlag(s, i)
-			if !ok {
-				return 0
-			}
-			if from, to := curlPassword(s, at); to > from && random(s[from:to]) && !reference(s[from:to]) {
-				return add(from, to)
+			if at, curl := userFlag(s, i); at > 0 {
+				if from, to := userPassword(s, at, curl); to > from && random(s[from:to]) && !reference(s[from:to]) {
+					return add(from, to)
+				}
 			}
 			return 0
 		})
