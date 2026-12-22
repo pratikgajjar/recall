@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -78,6 +77,8 @@ func (a *CodexAdapter) ScanStream(ctx context.Context, prev string, emit EmitFun
 	nextMap := map[string]fileState{}
 	be := newBatchEmitter(emit, func() string { return encodeFileCkpt(nextMap) }, a.batchSessions)
 
+	logs := newSessionLogs(be, prevMap, nextMap, func(path string) (logRead, error) { return a.readWhole(ctx, path) })
+
 	err := scanTwice(func(fn func(string, fs.DirEntry) error) error {
 		return a.walk(func(path string, d fs.DirEntry, err error) error {
 			if cErr := ctx.Err(); cErr != nil {
@@ -89,7 +90,7 @@ func (a *CodexAdapter) ScanStream(ctx context.Context, prev string, emit EmitFun
 			return fn(path, d)
 		})
 	}, func(path string, d fs.DirEntry) error {
-		return a.scanFile(ctx, path, d, prevMap, nextMap, be)
+		return a.scanFile(ctx, path, d, logs)
 	})
 	if err != nil {
 		return err
@@ -98,7 +99,7 @@ func (a *CodexAdapter) ScanStream(ctx context.Context, prev string, emit EmitFun
 }
 
 // scanFile indexes one rollout the walk listed.
-func (a *CodexAdapter) scanFile(ctx context.Context, path string, d fs.DirEntry, prevMap, nextMap map[string]fileState, be *batchEmitter) error {
+func (a *CodexAdapter) scanFile(ctx context.Context, path string, d fs.DirEntry, logs *sessionLogs) error {
 	compressed, isLog := codexLogName(d.Name())
 	if !isLog {
 		return nil
@@ -108,63 +109,44 @@ func (a *CodexAdapter) scanFile(ctx context.Context, path string, d fs.DirEntry,
 		return errMoved
 	}
 	size, mtime := st.Size(), st.ModTime().UnixNano()
-	prevSt, ok := prevMap[path]
+	prevSt, ok := logs.state(path)
 
 	if ok && prevSt.Size == size && prevSt.MTime == mtime {
-		nextMap[path] = prevSt
-		be.took(prevSt.SID, path)
+		logs.next[path] = prevSt
 		return nil
 	}
 	// A compressed log cannot be resumed at a byte offset: the offset is in
 	// the decompressed stream, not in the file. Changed .zst files are
 	// reparsed in full; the size+mtime check above still skips them when
 	// they have not changed.
-	if !compressed && ok && prevSt.SID != "" && be.movedFrom(prevSt.SID, path) == "" && size > prevSt.Size && prevSt.Offset <= size {
+	if !compressed && ok && prevSt.SID != "" && size > prevSt.Size && prevSt.Offset <= size {
 		if p, e := a.parse(ctx, path, prevSt.Offset, prevSt.Idx, prevSt.SID, true); e == nil {
-			be.took(prevSt.SID, path)
-			nextMap[path] = fileState{Size: size, MTime: mtime, Offset: p.endOffset, Idx: p.nextIdx, SID: prevSt.SID}
+			logs.next[path] = fileState{Size: size, MTime: mtime, Offset: p.endOffset, Idx: p.nextIdx, SID: prevSt.SID}
 			if len(p.msgs) == 0 {
 				return nil // grew by non-message lines; nothing new to index
 			}
 			s := p.session(prevSt.SID)
 			s.Append = true
 			s.StartedAt, s.Project, s.Title = 0, "", ""
-			return be.add(s, p.msgs)
+			return logs.append(s, p.msgs)
 		}
 	}
+	return logs.replace(path)
+}
 
-	p, e := a.parse(ctx, path, 0, 0, "", true)
-	if errors.Is(e, fs.ErrNotExist) {
-		return errMoved
+// readWhole reads a rollout from its start.
+func (a *CodexAdapter) readWhole(ctx context.Context, path string) (logRead, error) {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return logRead{path: path}, err
 	}
-	next := fileState{Size: size, MTime: mtime, Offset: p.endOffset, Idx: p.nextIdx, SID: p.sessID}
-	if compressed {
-		next.Offset = 0 // see above: a stream offset is not a file offset
+	p, err := a.parse(ctx, path, 0, 0, "", true)
+	r := logRead{path: path, sess: p.session(p.sessID), msgs: p.msgs,
+		st: fileState{Size: st.Size(), MTime: st.ModTime().UnixNano(), Offset: p.endOffset, Idx: p.nextIdx, SID: p.sessID}}
+	if zstLog(path) {
+		r.st.Offset = 0 // an offset into the stream is not one into the file
 	}
-	if e == nil && p.sessID != "" && len(p.msgs) > 0 && be.indexed(p.sessID, path, next, prevMap) {
-		nextMap[path] = next
-		be.took(p.sessID, path)
-		return nil
-	}
-	if p.sessID != "" && len(p.msgs) > 0 {
-		if err := be.retake(p.sessID, path, nextMap); err != nil {
-			return err
-		}
-	}
-	if e != nil && zstDamaged(e) && p.sessID != "" && len(p.msgs) > 0 {
-		// A .zst cut short (damaged, or a partial copy): index the messages
-		// that decoded, and save no state, so the next scan reads it again.
-		// One cut before its first message indexes nothing, as any log
-		// recall cannot read.
-		return be.add(p.session(p.sessID), p.msgs)
-	}
-	if e != nil || p.sessID == "" || len(p.msgs) == 0 {
-		// Nothing indexed: no SID, so growth re-reads in full (see pi.go).
-		nextMap[path] = fileState{Size: size, MTime: mtime}
-		return nil
-	}
-	nextMap[path] = next
-	return be.add(p.session(p.sessID), p.msgs)
+	return r, err
 }
 
 func (a *CodexAdapter) Fetch(ctx context.Context, sourceID string) ([]Message, error) {

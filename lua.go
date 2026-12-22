@@ -190,6 +190,8 @@ func (a *luaAdapter) ScanStream(ctx context.Context, prev string, emit EmitFunc)
 	nextMap := map[string]fileState{}
 	be := newBatchEmitter(emit, func() string { return encodeFileCkpt(nextMap) }, a.batchSessions)
 
+	logs := newSessionLogs(be, prevMap, nextMap, func(path string) (logRead, error) { return a.readWhole(ctx, L, mod, path) })
+
 	walk := func(fn func(string, fs.DirEntry) error) error { return a.walkFiles(ctx, fn) }
 	err = scanTwice(walk, func(path string, d fs.DirEntry) error {
 		st, sErr := d.Info()
@@ -197,10 +199,9 @@ func (a *luaAdapter) ScanStream(ctx context.Context, prev string, emit EmitFunc)
 			return errMoved
 		}
 		size, mtime := st.Size(), st.ModTime().UnixNano()
-		prevSt, ok := prevMap[path]
+		prevSt, ok := logs.state(path)
 		if ok && prevSt.Size == size && prevSt.MTime == mtime {
 			nextMap[path] = prevSt // unchanged — keep the watermark, skip work
-			be.took(prevSt.SID, path)
 			return nil
 		}
 
@@ -212,7 +213,7 @@ func (a *luaAdapter) ScanStream(ctx context.Context, prev string, emit EmitFunc)
 		var e error
 		switch a.man.kind {
 		case "line":
-			e = a.streamLineFile(L, mod, path, size, mtime, prevMap, nextMap, be)
+			e = a.streamLineFile(L, mod, path, size, mtime, prevSt, ok, logs)
 		default: // "file"
 			e = a.streamWholeFile(L, mod, path, size, mtime, nextMap, be)
 		}
@@ -243,53 +244,42 @@ func (a *luaAdapter) streamWholeFile(L *lua.LState, mod *lua.LTable, path string
 
 // streamLineFile parses a JSONL file line-by-line via the plugin's line()
 // transform, resuming from the last byte offset when the file only grew.
-func (a *luaAdapter) streamLineFile(L *lua.LState, mod *lua.LTable, path string, size, mtime int64, prevMap, nextMap map[string]fileState, be *batchEmitter) error {
-	prevSt, hadPrev := prevMap[path]
+func (a *luaAdapter) streamLineFile(L *lua.LState, mod *lua.LTable, path string, size, mtime int64, prevSt fileState, hadPrev bool, logs *sessionLogs) error {
 	// A .zst log has no file offset to resume at (openLog): read it whole.
-	if hadPrev && !zstLog(path) && prevSt.SID != "" && be.movedFrom(prevSt.SID, path) == "" && size > prevSt.Size && prevSt.Offset <= size {
+	if hadPrev && !zstLog(path) && prevSt.SID != "" && size > prevSt.Size && prevSt.Offset <= size {
 		p, err := a.callLine(L, mod, path, prevSt.Offset, prevSt.Idx, prevSt.SID, mtime/1e6, true)
 		if err == nil {
-			be.took(prevSt.SID, path)
-			nextMap[path] = fileState{Size: size, MTime: mtime, Offset: p.endOffset, Idx: p.nextIdx, SID: prevSt.SID}
+			logs.next[path] = fileState{Size: size, MTime: mtime, Offset: p.endOffset, Idx: p.nextIdx, SID: prevSt.SID}
 			if len(p.msgs) == 0 {
 				return nil // grew by non-message lines; nothing new to index
 			}
 			s := p.session(a.man.id, prevSt.SID)
 			s.Append = true
 			s.StartedAt, s.Project, s.Title = 0, "", ""
-			return be.add(s, p.msgs)
+			return logs.append(s, p.msgs)
 		}
 	}
+	return logs.replace(path)
+}
 
+// readWhole reads a JSONL file from its start, in the time one file may take.
+func (a *luaAdapter) readWhole(ctx context.Context, L *lua.LState, mod *lua.LTable, path string) (logRead, error) {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return logRead{path: path}, err
+	}
+	fileCtx, cancel := context.WithTimeout(ctx, luaFileTimeout)
+	defer cancel()
+	L.SetContext(fileCtx)
+	defer L.SetContext(ctx)
+	mtime := st.ModTime().UnixNano()
 	p, err := a.callLine(L, mod, path, 0, 0, "", mtime/1e6, true)
-	if errors.Is(err, fs.ErrNotExist) {
-		return errMoved
-	}
-	next := fileState{Size: size, MTime: mtime, Offset: p.endOffset, Idx: p.nextIdx, SID: p.sessID}
+	r := logRead{path: path, sess: p.session(a.man.id, p.sessID), msgs: p.msgs,
+		st: fileState{Size: st.Size(), MTime: mtime, Offset: p.endOffset, Idx: p.nextIdx, SID: p.sessID}}
 	if zstLog(path) {
-		next.Offset = 0
+		r.st.Offset = 0
 	}
-	if err == nil && p.sessID != "" && len(p.msgs) > 0 && be.indexed(p.sessID, path, next, prevMap) {
-		nextMap[path] = next
-		be.took(p.sessID, path)
-		return nil
-	}
-	if p.sessID != "" && len(p.msgs) > 0 {
-		if err := be.retake(p.sessID, path, nextMap); err != nil {
-			return err
-		}
-	}
-	if err != nil && zstDamaged(err) && p.sessID != "" && len(p.msgs) > 0 {
-		// A .zst cut short: index what decoded, save no state (see codex.go).
-		return be.add(p.session(a.man.id, p.sessID), p.msgs)
-	}
-	if err != nil || p.sessID == "" || len(p.msgs) == 0 {
-		// Nothing indexed: no SID, so growth re-reads in full (see pi.go).
-		nextMap[path] = fileState{Size: size, MTime: mtime}
-		return nil
-	}
-	nextMap[path] = next
-	return be.add(p.session(a.man.id, p.sessID), p.msgs)
+	return r, err
 }
 
 // session assembles the Session a line-kind parse produced, carrying over the

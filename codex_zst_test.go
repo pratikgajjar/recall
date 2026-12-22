@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -108,9 +109,9 @@ func TestCodexArchiveMoveKeepsOneSession(t *testing.T) {
 	if err := os.Rename(filepath.Join(live, name), filepath.Join(archived, name)); err != nil {
 		t.Fatal(err)
 	}
-	ss, mm, ckpt, err = ad.Scan(ctx, ckpt)
-	if err != nil || len(ss) != 0 || !strings.Contains(ckpt, archived) || strings.Contains(ckpt, live) {
-		t.Fatalf("rescan after archive = %+v, %v, state %s; want nothing new, and the new name in the state", ss, err, ckpt)
+	ss, mm, _, err = ad.Scan(ctx, ckpt)
+	if err != nil || len(ss) != 1 || ss[0].Source != "codex" || ss[0].SourceID != "sess-zst-1" {
+		t.Fatalf("rescan after archive = %+v, %v", ss, err)
 	}
 	if err := ix.IngestBatch(ctx, "codex", ss, mm); err != nil {
 		t.Fatal(err)
@@ -412,6 +413,141 @@ func TestMovingAColdLogKeepsTheSession(t *testing.T) {
 					scan("current gamma", 4)
 				})
 			}
+		}
+	}
+}
+
+// Logs that share a session id come, grow, are compressed, archived and back,
+// in any order between two scans, with both adapters and any batch size. An
+// incremental scan then holds every message a full scan finds, each once, and
+// none that is on no log.
+func TestSharedSessionIsWhatAFullScanFinds(t *testing.T) {
+	for _, kind := range []string{"go", "lua"} {
+		for seed := range uint64(40) {
+			t.Run(fmt.Sprintf("%s/%d", kind, seed), func(t *testing.T) {
+				rnd := rand.New(rand.NewPCG(seed, 31))
+				root := t.TempDir()
+				roots := []string{filepath.Join(root, "live"), filepath.Join(root, "archived")}
+				for _, r := range roots {
+					if err := os.Mkdir(r, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				batch := int(seed % 3)
+				var ad StreamingAdapter = &CodexAdapter{Root: roots[0], More: roots[1:], batchSessions: batch}
+				if kind == "lua" {
+					l := luaAdapterFor(t, "plugins/codex.lua", roots[0])
+					l.man.roots, l.batchSessions = roots, batch
+					ad = l
+				}
+				type log struct {
+					name    string
+					root, n int
+					zst     bool
+					data    []byte
+				}
+				var logs []*log
+				clock := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+				path := func(l *log) string {
+					p := filepath.Join(roots[l.root], l.name)
+					if l.zst {
+						p += ".zst"
+					}
+					return p
+				}
+				write := func(l *log) {
+					data := l.data
+					if l.zst {
+						data = zstCompress(t, data)
+					}
+					if err := os.WriteFile(path(l), data, 0o644); err != nil {
+						t.Fatal(err)
+					}
+					clock = clock.Add(time.Minute)
+					if err := os.Chtimes(path(l), clock, clock); err != nil {
+						t.Fatal(err)
+					}
+				}
+				say := func(l *log, n int) {
+					for range n {
+						l.data = append(l.data, codexMsg("user", fmt.Sprintf("%s says %d", l.name, l.n), "2026-05-01T10:00:00Z")+"\n"...)
+						l.n++
+					}
+				}
+				ix, ckpt := newTestIndex(t), ""
+				var did []string
+				for range 8 {
+					for range 1 + rnd.IntN(3) {
+						if op := rnd.IntN(5); len(logs) == 0 || op == 0 && len(logs) < 4 {
+							l := &log{name: fmt.Sprintf("rollout-2026-05-01T10-%02d-00-%c.jsonl", rnd.IntN(60), 'a'+rune(len(logs)))}
+							l.data = []byte(codexMeta("s1", "/w", "2026-05-01T10:00:00Z") + "\n")
+							say(l, 1+rnd.IntN(4))
+							logs = append(logs, l)
+							write(l)
+							did = append(did, "new "+l.name)
+						} else {
+							l := logs[rnd.IntN(len(logs))]
+							was := path(l)
+							switch op {
+							case 1:
+								l.zst = !l.zst
+							case 2:
+								l.root = 1 - l.root
+							default:
+								l.zst = false
+								say(l, 1+rnd.IntN(3))
+							}
+							if err := os.Remove(was); err != nil {
+								t.Fatal(err)
+							}
+							write(l)
+							did = append(did, was[len(root):]+" -> "+path(l)[len(root):])
+						}
+					}
+					did = append(did, "scan")
+					if err := ad.ScanStream(context.Background(), ckpt, func(ss []Session, mm []Message, next string) error {
+						ckpt = next
+						return ix.IngestBatch(context.Background(), "codex", ss, mm)
+					}); err != nil {
+						t.Fatal(err)
+					}
+					rows, err := ix.DB().Query(`SELECT idx, text FROM messages_fts`)
+					if err != nil {
+						t.Fatal(err)
+					}
+					got := map[string]int{}
+					for rows.Next() {
+						var idx int
+						var text string
+						if err := rows.Scan(&idx, &text); err != nil {
+							t.Fatal(err)
+						}
+						got[fmt.Sprint(idx, " ", text)]++
+					}
+					rows.Close()
+					want := map[int]string{}
+					_, mm, _, err := collectScan(context.Background(), &CodexAdapter{Root: roots[0], More: roots[1:]}, "")
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, m := range mm {
+						want[m.Idx] = m.Text // the later one wins, as in ingest
+					}
+					for idx, text := range want {
+						if got[fmt.Sprint(idx, " ", text)] == 0 {
+							t.Errorf("no %d %q", idx, text)
+						}
+					}
+					for m, n := range got {
+						if n != 1 {
+							t.Errorf("%q is there %d times", m, n)
+						}
+					}
+					if t.Failed() {
+						t.Fatalf("index %v\nafter %s", got, strings.Join(did, "\n"))
+					}
+				}
+			})
 		}
 	}
 }
