@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -230,7 +231,7 @@ func TestConfiguredStoreLeavesNoMarker(t *testing.T) {
 	if _, err := s.Search("walrus", SearchOpts{Limit: 10}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(s.seen); !os.IsNotExist(err) {
+	if _, err := os.Stat(s.sova.seen); !os.IsNotExist(err) {
 		t.Fatalf("marker: %v", err)
 	}
 }
@@ -371,6 +372,55 @@ func TestMovedSessionWithTheStoreDownIsNotGone(t *testing.T) {
 	}
 	if got := show(); !strings.Contains(got, "recall index --full --prune") {
 		t.Errorf("no store: %s", got)
+	}
+}
+
+// The store answers whether it keeps a session, then fails to read it. That
+// session is not gone either.
+func TestStoreThatFailsAReadIsNotAGoneSession(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if err := os.MkdirAll(filepath.Join(home, ".pi", "agent", "sessions"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var q struct{ From int64 }
+		if b, _ := io.ReadAll(r.Body); JSONUnmarshal(b, &q) == nil && q.From == 1<<62 {
+			fmt.Fprint(w, `{"stored":true}`)
+			return
+		}
+		http.Error(w, "cannot read entry 7", http.StatusConflict)
+	}))
+	defer srv.Close()
+	t.Setenv("RECALL_SOVA_URL", srv.URL)
+	ix := localIndex(t, "walrus in codex")
+	const moved = "01a2956d-0000-7fb1-ad8d-3b90f2ce9597"
+	if err := ix.IngestBatch(context.Background(), "pi", []Session{{SourceID: moved, Title: "moved", StartedAt: 1, MsgCount: 1}},
+		[]Message{{SourceID: moved, Idx: 0, Role: "user", TS: 1, Text: "walrus in pi"}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"pi:" + moved, "pi:" + storedID} { // one on the index, one only in the store
+		err := printTranscriptTo(context.Background(), io.Discard, ix, id, false, transcriptOpts{})
+		if err == nil || !strings.Contains(err.Error(), "cannot read entry 7") || strings.Contains(err.Error(), "prune") {
+			t.Errorf("show %s: %v", id, err)
+		}
+	}
+}
+
+// Any answer from the store at the default URL marks it, not only find's: a
+// user who only ran show still hears about it when it is down.
+func TestShowMarksTheDefaultStoreSeen(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("RECALL_SOVA_URL", "")
+	t.Setenv("SOVA_URL", "")
+	localIndex(t, "walrus in codex")
+	st := newSovaStore()
+	st.URL = newFakeSova(t).srv.URL // stands in for the default URL
+	if _, err := st.stored(context.Background(), storedID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(st.seen); err != nil {
+		t.Fatalf("no marker: %v", err)
 	}
 }
 

@@ -20,16 +20,11 @@ import (
 type searcher struct {
 	ix   *Index
 	sova *sovaStore
-	// seen is a marker file beside the index: the store at the default URL
-	// answered here once. find reads the index read-only, so not a meta row.
-	seen string
 	// notes are said once, after the hits: what was not searched.
 	notes []string
 }
 
-func newSearcher(ix *Index) *searcher {
-	return &searcher{ix: ix, sova: newSovaStore(), seen: defaultIndexPath() + ".store-seen"}
-}
+func newSearcher(ix *Index) *searcher { return &searcher{ix: ix, sova: newSovaStore()} }
 
 func (s *searcher) note(format string, args ...any) {
 	n := fmt.Sprintf(format, args...)
@@ -82,7 +77,6 @@ func (s *searcher) Search(query string, opts SearchOpts) ([]Hit, error) {
 		}
 		return local, nil
 	}
-	s.markSeen()
 	if b := res.Building; b != nil {
 		s.note("// Sova's session index is being built (%d of %d sessions read): older pi sessions may be missing", b.Read, b.Sessions)
 	}
@@ -151,7 +145,7 @@ func lookupSession(ix *Index, id string) (*Session, error) {
 			return &Session{Source: "pi", SourceID: sid}, nil
 		}
 		if down := s.down(sErr); down != nil {
-			return nil, fmt.Errorf("session %s is not in recall's index, and may be one Sova keeps: %w", id, down)
+			return nil, fmt.Errorf("%v\nIt may also be one Sova keeps: %w", err, down)
 		}
 	}
 	return nil, err
@@ -218,7 +212,7 @@ func (s *searcher) storeExpected() bool {
 	if s.sova.Configured || s.ix.GetMeta(metaStoreKeeps) != "" {
 		return true
 	}
-	_, err := os.Stat(s.seen)
+	_, err := os.Stat(s.sova.seen)
 	return err == nil
 }
 
@@ -232,30 +226,28 @@ func (s *searcher) down(err error) error {
 	return &storeDown{url: s.sova.URL, err: err}
 }
 
-// unreadStored is why a pi session on the index could not be read from its
-// file: it may have moved to a store that is down. Nil when the store answers
-// or none is expected, so the session is gone.
-func unreadStored(ctx context.Context, ix *Index, s *Session) error {
+// unreadStored is why a pi session on the index could be read neither from a
+// file nor from the store: err, the failed read, says why the store did not
+// give it, else the store is asked. Nil when the store does not keep it, or
+// none is expected: then the session is gone.
+func unreadStored(ctx context.Context, ix *Index, s *Session, err error) error {
 	if s.Source != "pi" {
 		return nil
 	}
 	sr := newSearcher(ix)
-	_, err := sr.sova.stored(ctx, s.SourceID)
+	var kept bool
+	if nf := (*noFile)(nil); errors.As(err, &nf) {
+		err = nf.err
+	} else {
+		kept, err = sr.sova.stored(ctx, s.SourceID)
+	}
+	if kept {
+		err = errors.New("it keeps the session, and the read failed: try again")
+	}
 	if down := sr.down(err); down != nil {
 		return fmt.Errorf("pi session %s has no file, and may be one Sova keeps: %w", s.SourceID, down)
 	}
 	return nil
-}
-
-// markSeen records that the store at the default URL answered. Best effort:
-// without the marker, find only says less when that store is down.
-func (s *searcher) markSeen() {
-	if !s.sova.atDefault() {
-		return // with the env unset, find would not ask this one
-	}
-	if _, err := os.Stat(s.seen); err != nil {
-		_ = os.WriteFile(s.seen, nil, 0o644)
-	}
 }
 
 // nothingListens reports whether err is a connect that found no store at that

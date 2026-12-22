@@ -1013,14 +1013,14 @@ func printTranscriptTo(ctx context.Context, w io.Writer, ix *Index, id string, a
 		msgs, err = ad.Fetch(ctx, s.SourceID)
 	}
 	if err != nil {
-		if down := unreadStored(ctx, ix, stored); down != nil {
+		if down := unreadStored(ctx, ix, stored, err); down != nil {
 			return down // never "prune it": the store has it
 		}
 		// Read handles are query_only, so this path cannot prune. Point at the
 		// command that can: nothing else removes a session whose source file was
 		// deleted, so those rows stay searchable and cost a wasted read forever.
 		if ad.Available() && strings.Contains(err.Error(), "not found") {
-			return fmt.Errorf("%w (gone from %s; clear it with `recall index --full --prune`)", err, s.Source)
+			return fmt.Errorf("%w (gone from %s; clear it with `recall index --full --prune`)", err, stored.Source)
 		}
 		return err
 	}
@@ -1091,7 +1091,7 @@ func runOpen(args []string) error {
 	}
 	target := ad.OpenURL(s.SourceID)
 	if target == "" {
-		if down := unreadStored(context.Background(), ix, s); down != nil {
+		if down := unreadStored(context.Background(), ix, s, nil); down != nil {
 			return down
 		}
 		return fmt.Errorf("source %q does not support deep-link open", s.Source)

@@ -162,14 +162,20 @@ func (a *PiAdapter) Fetch(ctx context.Context, sourceID string) ([]Message, erro
 // FetchSession reads a session whole, with what its entries say about it.
 func (a *PiAdapter) FetchSession(ctx context.Context, sourceID string) (Session, []Message, error) {
 	// A session Sova keeps is current only on its store.
+	var storeErr error
 	if a.Store != nil {
 		r := &storeReader{ctx: ctx, s: a.Store, session: sourceID}
-		if res, err := a.parseFrom(ctx, r, 0, 0, sourceID, false); err == nil && r.stored {
+		res, err := a.parseFrom(ctx, r, 0, 0, sourceID, false)
+		if err == nil && r.stored {
 			return res.session(sourceID), res.msgs, nil
 		}
+		storeErr = err
 	}
 	found := a.find(sourceID)
 	if found == "" {
+		if storeErr != nil {
+			return Session{}, nil, &noFile{session: sourceID, err: storeErr}
+		}
 		return Session{}, nil, fmt.Errorf("pi session %s not found", sourceID)
 	}
 	res, err := a.parse(ctx, found, 0, 0, sourceID, false)

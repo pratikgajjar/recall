@@ -40,6 +40,10 @@ type sovaStore struct {
 	// default URL, unless something else says a store is expected
 	// (searcher.storeExpected).
 	Configured bool
+	// seen is a marker file beside the index: the store at the default URL
+	// answered here once. find and show read the index read-only, so not a
+	// meta row.
+	seen string
 }
 
 const defaultSovaURL = "http://127.0.0.1:7717"
@@ -64,7 +68,20 @@ func newSovaStore() *sovaStore {
 	if u == "" {
 		u = defaultSovaURL
 	}
-	return &sovaStore{URL: strings.TrimRight(u, "/"), Client: &http.Client{Timeout: 2 * time.Minute}, Configured: configured}
+	return &sovaStore{URL: strings.TrimRight(u, "/"), Client: &http.Client{Timeout: 2 * time.Minute}, Configured: configured,
+		seen: defaultIndexPath() + ".store-seen"}
+}
+
+// markSeen records that the store at the default URL answered, whichever
+// command asked. Best effort: without the marker, recall only says less when
+// that store is down.
+func (s *sovaStore) markSeen() {
+	if s.seen == "" || !s.atDefault() {
+		return // with the env unset, recall would not ask this one
+	}
+	if _, err := os.Stat(s.seen); err != nil {
+		_ = os.WriteFile(s.seen, nil, 0o644)
+	}
 }
 
 type storedPage struct {
@@ -96,7 +113,11 @@ func (s *sovaStore) post(ctx context.Context, path string, body any, out any) er
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("sova %s: %d %s", path, resp.StatusCode, strings.TrimSpace(string(data)))
 	}
-	return JSONUnmarshal(data, out)
+	if err := JSONUnmarshal(data, out); err != nil {
+		return err
+	}
+	s.markSeen()
+	return nil
 }
 
 // sovaHits is what GET /search answers.
@@ -147,7 +168,11 @@ func (s *sovaStore) search(ctx context.Context, query string, opts SearchOpts) (
 	if resp.StatusCode != http.StatusOK {
 		return out, fmt.Errorf("sova /search: %d %s", resp.StatusCode, strings.TrimSpace(string(data)))
 	}
-	return out, JSONUnmarshal(data, &out)
+	if err := JSONUnmarshal(data, &out); err != nil {
+		return out, err
+	}
+	s.markSeen()
+	return out, nil
 }
 
 // page is up to max entries of session from entry from on.
@@ -187,6 +212,15 @@ func (e *storeDown) Error() string {
 	}
 	return fmt.Sprintf("Sova did not answer at %s (%v)", e.url, err)
 }
+
+// noFile is a pi session with no file whose read from the store failed too.
+// Whether a store is expected decides what to tell the user (unreadStored).
+type noFile struct {
+	session string
+	err     error // of the store
+}
+
+func (e *noFile) Error() string { return "pi session " + e.session + " not found" }
 
 // storeReader reads a stored session's entries as JSONL lines, a page at a
 // time as they are consumed. Next is how many entries it has read through.
