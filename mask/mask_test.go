@@ -175,6 +175,7 @@ func TestEncodedAndSplit(t *testing.T) {
 		"named header":          {"X-Api-Key: " + pw, pw},
 		"named flag":            {"tool --token " + pw + " run", pw},
 		"named cookie":          {"cookie=" + pw, pw},
+		"curl long user":        {"curl --user me:" + pw + " https://x", pw},
 		"curl user":             {"curl -u me:" + pw + " https://x", pw},
 		"password bracket":      {"password: Abc9(x7Kq2", "Abc9(x7Kq2"},
 		"short password":        {"wifi password: 48291374", "48291374"},
@@ -252,7 +253,8 @@ func TestHiddenForms(t *testing.T) {
 		{"USER: bob PASS: " + pw, pw}, {"password: $" + low, low}, {`password: "!` + low + `"`, low}, {"password: @" + low, low},
 		{`\u00absk\u00bb` + ant[2:], ant}, {ant[:9] + `\u200b` + ant[9:], ant},
 		{"- name: DB_PASSWORD\n  value: " + pw, pw}, {`os.environ["DB_PASSWORD"] = "` + pw + `"`, pw}, {`"X-Api-Key": ["` + pw + `"]`, pw},
-		{"curl -s -b 'a=b; session=" + pw + "' https://x", pw}, {"machine x.dev login bob password " + pw, pw}, {"mysql -h db -u root -p" + pw + " app", pw},
+		{"curl -s -b 'a=b; session=" + pw + "' https://x", pw}, {"machine x.dev login bob password " + pw, pw}, {"mysql -h db -u root -p" + pw + " app", pw}, {"mysql -u root -p'" + pw + "' app", pw},
+		{"mysql::server::root_password: '" + pw + "'", pw}, {":password: " + pw, pw}, {"{password: " + pw + "}", pw},
 		{"redis-cli -h x -a " + pw + " ping", pw},
 	} {
 		if got := Text(c.in, "<masked>"); leaks(got, c.tok) || !strings.Contains(got, "<masked>") {
@@ -270,6 +272,21 @@ func TestHiddenForms(t *testing.T) {
 		if got := JSON(raw, "<masked>"); leaks(string(got), pw) || leaks(string(got), low) {
 			t.Errorf("%s", got)
 		}
+	}
+	for _, in := range []string{
+		`{"title":"login with password fails","id":12}`, `[{"title":"login via password broken","n":1},{"title":"next one"}]`,
+		`{"password":12345678}`, `{"stats":{"pass":1234}}`, `{"summary":{"pass":0.9512,"fail":0.0488}}`, `{"pass": 123456, "x":[{"pass":1234567}]}`,
+		`{"Send Credentials":"\u8cc7\u683c\u60c5\u5831","secret":"\u3299\ufe0f","token":"\u003ctoken>"}`, `{"env":"A_CLIENT_SECRET=\nB2_VERSION_NAME3=x"}`,
+	} {
+		if got := Text(in, "<masked>"); got != in {
+			t.Errorf("changed %s: %s", in, got)
+		}
+		if got := string(JSON([]byte(in), "<masked>")); got != in {
+			t.Errorf("JSON changed %s: %s", in, got)
+		}
+	}
+	if got := Text(`{"text":"machine h login me password `+pw+`"}`, "<masked>"); got != `{"text":"machine h login me password <masked>"}` {
+		t.Error(got)
 	}
 	for _, in := range []string{
 		`{"secrets":["` + pw + `","` + pw + `x"],"n":1}`, `[{"name":"DB_PASSWORD","value":"` + pw + `"}]`,
@@ -319,6 +336,7 @@ func TestStays(t *testing.T) {
 		"key: value2024, the key: 12345678, monkey: business99x",
 		"~/ambitious/mem-zero/mirror/control-plane-go/internal/fleet/config/config.go:595",
 		"-----BEGIN PRIVATE KEY----- is how a key starts",
+		"a{-webkit-user-select:none;-moz-user-select:a1b2c3d4e5}",
 		"-----BEGIN PUBLIC KEY-----\n" + made(44, b64, 64) + "\n-----END PUBLIC KEY-----",
 		enc("just a long note about nothing in particular, written twice over"),
 		"2026-12-22T03:47:32.379245213Z took 1m2.5s, 12076kB",
@@ -328,7 +346,7 @@ func TestStays(t *testing.T) {
 		"auth: oauth2-proxy, docker run -u 1000:1000abcd12, auth=01a29bdc-22ea-7eab-9e92-6817042f81ab secret: MEM0_API_KEY2",
 		"\x1b[32mok\x1b[0m «staging» alpha7 took 2s, <token>none</token>, git clone https://github.com/a/b2@v2",
 		"password:\n  secretName: db2 password=\"must be 8 characters\" password: !Ref DbSecret2Arn",
-		"Cookie: theme=dark; lang=en; ab_test=variant2b", "use sshpass -p with care, mysql -port and redis-cli -a flag",
+		"Cookie: theme=dark; lang=en; ab_test=variant2b", "use sshpass -p with care, mysql -port and redis-cli -a flag, docker run --name mysql -p127.0.0.1:3306:3306 x, login and password reset2 flow",
 		"password: $db_pass2 password: @config/pass1.txt pass=!cfg.opts2.pw1 args[token2] = parse(x)",
 		"eval pass: ≥95% of runs, pass: 95/100, pass: 99.51%, pass: 10:30:05", ":fortune_cookie: #s-1234567 :old_key: abc12345",
 	} {
@@ -343,6 +361,9 @@ func TestStays(t *testing.T) {
 
 func TestJSON(t *testing.T) {
 	gh, pw := "ghp_"+made(1, alnum, 36), made(30, alnum, 16)
+	if got := string(JSON([]byte(`{"text":"{\"token\": \"`+gh+`\"}"}`), "<masked>")); got != `{"text":"{\"token\": \"<masked>\"}"}` {
+		t.Error(got)
+	}
 	inner, _ := json.Marshal(map[string]string{"cmd": "curl -H \"Authorization: Bearer " + pw + "\""})
 	doc := map[string]any{
 		"n": 12345678901234567, "sha": made(41, hexa, 40), "text": "a <b> & " + gh, "nested": string(inner),
@@ -395,7 +416,7 @@ func TestSnippet(t *testing.T) {
 // No text takes long: 60 KB dense with what each pattern starts on.
 func TestLinear(t *testing.T) {
 	for _, unit := range []string{"a:", "a=", "token:a:", "a-", "a.a.", "x=y=", `\"k\":`, "%41", "ghp_a", "sk-ant-a-", "xoxb-", "xoxb-1",
-		"AKIA ", "://a:", "-----BEGIN PRIVATE KEY-----", "basic a ", "--token ", "aGVsbG8gd29ybGQg", made(50, b64, 64) + "\n", "word ", "'+'", "\n", "eyJ", "-u a:", "\x1b[0m", "«", "a/", "password=\"", "cookie: a=", "cookie=", "cookie:a=", "curl -b ", "mysql -p", "login a password ", "name: a\nvalue:", "Cookie: a1=b2;", `{"a":[`, `"a",`, "<a>", "password:\n", "eyJ.", `\\/`, `\\\\\\\\`, `password:\\n`, `\\u2265`} {
+		"AKIA ", "://a:", "-----BEGIN PRIVATE KEY-----", "basic a ", "--token ", "aGVsbG8gd29ybGQg", made(50, b64, 64) + "\n", "word ", "'+'", "\n", "eyJ", "-u a:", "\x1b[0m", "«", "a/", "password=\"", "cookie: a=", "cookie=", "cookie:a=", "password=a;b", "?key=", `{"password":1`, `\n` + made(50, b64, 76), "a <b> token: " + made(55, alnum, 20) + " ", "curl -b ", "mysql -p", "login a password ", "name: a\nvalue:", "Cookie: a1=b2;", `{"a":[`, `"a",`, "<a>", "password:\n", "eyJ.", `\\/`, `\\\\\\\\`, `password:\\n`, `\\u2265`} {
 		text := strings.Repeat(unit, 60_000/len(unit))
 		start := time.Now()
 		Text(text, "<masked>")

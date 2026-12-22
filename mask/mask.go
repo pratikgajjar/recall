@@ -14,6 +14,7 @@
 package mask
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/base64"
 	"encoding/json"
@@ -133,8 +134,11 @@ func JSON(raw []byte, with string) []byte {
 				masked = Value(name, s, with)
 			}
 			if masked != s {
-				enc, _ := json.Marshal(masked)
-				out = append(append(out, raw[at:i]...), enc...)
+				var enc bytes.Buffer // < and > stay: with may hold them
+				e := json.NewEncoder(&enc)
+				e.SetEscapeHTML(false)
+				_ = e.Encode(masked)
+				out = append(append(out, raw[at:i]...), bytes.TrimSuffix(enc.Bytes(), []byte("\n"))...)
 				at = end
 			}
 		}
@@ -175,7 +179,8 @@ func Snippet(snippet, full, with string, cutStart bool) string {
 				break
 			}
 			at += i
-			hit := slices.ContainsFunc(found, func(f span) bool { return f.from < at+len(plain) && f.to > at })
+			next, _ := slices.BinarySearchFunc(found, at, func(f span, at int) int { return cmp.Compare(f.to, at+1) })
+			hit := next < len(found) && found[next].from < at+len(plain)
 			if from < 0 || hit {
 				from = at
 			}
@@ -610,9 +615,9 @@ func strong(s string, depth int) []span {
 		if from == i || from == 0 || strings.IndexByte("?&;#", s[from-1]) < 0 {
 			return 0
 		}
-		name, v := s[from:i], until(s[i+1:], " \t\r\n&\"'<>|\\`)")
+		name, v := s[from:i], until(s[i+1:min(len(s), i+1+window)], paramEnds)
 		if strings.EqualFold(name, "x-amz-signature") && v != "" || paramSecret(name) && random(v) && !reference(v) && !(uuid.MatchString(v) && secretName(name) == notSecret) {
-			return add(i+1, i+1+len(v))
+			return add(i+1, i+1+len(until(s[i+1:], paramEnds)))
 		}
 		return 0
 	})
@@ -644,6 +649,9 @@ func strong(s string, depth int) []span {
 	}
 	for _, name := range []string{" -u", "-user"} {
 		each(s, name, func(i int) int {
+			if name == "-user" && (s[i-min(i, 1)] != '-' || i > 1 && !strings.ContainsAny(s[i-2:i-1], " \t\n'\"")) {
+				return 0 // -webkit-user-select: none
+			}
 			i += strings.IndexByte(name, '-')
 			if f, ok := at(curlUser, s[i:]); ok && random(s[i+f.from:i+f.to]) && !reference(s[i+f.from:i+f.to]) && !numericUser.MatchString(s[i:i+f.from]) {
 				return add(i+f.from, i+f.to)
@@ -733,16 +741,17 @@ func until(s, ends string) string {
 // where it starts.
 func wrapped(v string, from int) (string, int) {
 	lines := strings.SplitAfter(v, "\n")
-	joined, to := "", from
+	var joined strings.Builder
+	to := from
 	for i, l := range lines {
 		text := strings.TrimSpace(l)
 		if i > 0 && len(strings.TrimSpace(lines[i-1])) < 60 {
 			break
 		}
-		joined += text
+		joined.WriteString(text)
 		to = from + strings.Index(v[to-from:], text) + (to - from) + len(text)
 	}
-	return joined, to
+	return joined.String(), to
 }
 
 // decoded is the text base64 v stands for, or "" when it is not text: an
@@ -810,7 +819,7 @@ func named(s string) []span {
 			continue
 		}
 		name := s[from:to]
-		if s[i] == ':' && from > 0 && s[from-1] == ':' { // an emoji's :name:
+		if s[i] == ':' && from > 0 && s[from-1] == ':' && (from < 2 || s[from-2] != ':') && secretName(name) != password { // an emoji's :name:
 			continue
 		}
 		if s[i] == ':' && name == "PASS" && !generated(until(strings.TrimLeft(s[i+1:min(len(s), i+maxNamed)], " \t"), " \t\r\n/")) {
@@ -821,7 +830,12 @@ func named(s string) []span {
 			at++
 		}
 		begin := at
-		at = len(s) - len(strings.TrimLeft(s[at:], marks+" \t"))
+		for at < len(s) && (strings.IndexByte("\"'`*_ \t", s[at]) >= 0 || s[at] == '\\' && opensQuote(s[at:])) {
+			at++
+		}
+		if strings.ContainsAny(s[to:i], "\"'") && !strings.ContainsAny(s[begin:at], "\"'`") && bare.MatchString(s[at:min(len(s), at+40)]) {
+			continue // JSON: a number is a count, or a result
+		}
 		if isCookie(name) {
 			if pairs := cookies(until(s[at:min(len(s), at+4*window)], "\r\n\"'`")); len(pairs) > 0 {
 				for _, p := range pairs {
@@ -903,14 +917,22 @@ var commands = []struct {
 	has string
 	re  *regexp.Regexp
 }{
-	{"sshpass", regexp.MustCompile(`sshpass[ \t]+-p[ \t]*["']?([^\s"']{4,})`)},
-	{"mysql", regexp.MustCompile(`mysql\w*[ \t][^\n|;]{0,200}?[ \t]?-p([^\s"']{6,})`)},
-	{"redis-cli", regexp.MustCompile(`redis-cli[ \t][^\n|;]{0,200}?[ \t]?-a[ \t]+["']?([^\s"']{6,})`)},
-	{"login", regexp.MustCompile(`login[ \t]+\S{1,100}\s+password[ \t]+(\S{6,})`)}, // .netrc
-	{"curl", regexp.MustCompile(`curl[ \t][^\n|]{0,500}?[ \t]?(?:-b|--cookie)[ \t=]+["']?([^"'\n]+)`)},
+	{"sshpass", regexp.MustCompile(`sshpass[ \t]+-p[ \t]*["']?([^\s"'\\]{4,})`)},
+	{"mysql", regexp.MustCompile(`mysql\w*[ \t][^\n|;]{0,200}?[ \t]?-p["']?([^\s"'\\]{6,})`)},
+	{"redis-cli", regexp.MustCompile(`redis-cli[ \t][^\n|;]{0,200}?[ \t]?-a[ \t]+["']?([^\s"'\\]{6,})`)},
+	{"login", regexp.MustCompile(`(?m)login[ \t]+\S{1,100}\s+password[ \t]+([^\s"'\\,;<>{}]{6,})[ \t]*(?:$|["'\\])`)}, // .netrc
+	{"curl", regexp.MustCompile(`curl[ \t][^\n|]{0,500}?[ \t]?(?:-b|--cookie)[ \t=]+["']?([^"'\\\n]+)`)},
 }
 
 var envEntry = regexp.MustCompile(`name:[ \t]*["']?([\w.-]{2,100})["']?[ \t]*\r?\n[ \t]*value:[ \t]*["']?([^\s"']{6,512})`)
+
+var bare = regexp.MustCompile(`^(?:-?\d[\d.eE+-]*|true|false|null)\s*[,}\]]`)
+
+// opensQuote says s starts with an escaped quote, however often escaped.
+func opensQuote(s string) bool {
+	s = strings.TrimLeft(s[:min(len(s), 16)], `\`)
+	return s != "" && strings.IndexByte("\"'`", s[0]) >= 0
+}
 
 // quoted is the value that opens with a quote at s[at:], up to the same
 // quote on its line, and where it starts.
@@ -972,6 +994,9 @@ func cookies(s string) []span {
 // whole says v, all of it the value of a name of this kind, is a credential:
 // punctuation in it ends nothing.
 func whole(kind nameKind, v string) bool {
+	if strings.Contains(v, `\u`) { // judged by what it says
+		v = escape.ReplaceAllStringFunc(v, unescape)
+	}
 	switch {
 	case kind == notSecret || len(v) < 6 || placeholder(v) || reference(v) || uuid.MatchString(v) || kind != password && kebab.MatchString(v):
 		return false
@@ -1016,6 +1041,8 @@ func scattered(v string) bool {
 
 var digitRuns = regexp.MustCompile(`\d+`)
 
+const paramEnds = " \t\r\n&\"'<>|\\`)"
+
 var authScheme = regexp.MustCompile(`^(?i:bearer|basic|token|bot|apikey)[ \t]+`)
 
 // namedValue is the length of the credential at the start of v, the text
@@ -1038,6 +1065,9 @@ func namedValue(name, v string) int {
 	value := strings.TrimRight(rest[:n], ".*")
 	if !strings.Contains(value, "(") {
 		value = strings.TrimRight(value, ")")
+	}
+	if !strings.ContainsAny(value, "{[") { // the end of what holds it
+		value = strings.TrimRight(value, "}]")
 	}
 	switch {
 	case !random(value) && (kind != password || len(value) < 6 || !strings.ContainsAny(value, "0123456789!@#%^&")),
@@ -1155,7 +1185,7 @@ var (
 	kebab = regexp.MustCompile(`^[a-z]+\d{0,2}(?:-[a-z]+\d{0,2})+$`)
 	uuid  = regexp.MustCompile(`(?i)^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
 	// measure is a result, not a password: ≥95%, 12/15, 10:30:05.
-	measure     = regexp.MustCompile(`^(?:[≥≤<>~±+]*\d[\d.,]*%|[≥≤~±]+\d[\d.,]*|\d+/\d+|\d+(?::\d+)+)$`)
+	measure     = regexp.MustCompile(`^(?:\d*\.\d+|[\d.]+:[\d:]+|[≥≤<>~±+]*\d[\d.,]*%|[≥≤~±]+\d[\d.,]*|\d+/\d+|\d+(?::\d+)+)$`)
 	numericUser = regexp.MustCompile(`[ =]\d+:$`)
 	variable    = regexp.MustCompile(`^(?:[A-Z][A-Z0-9_]*|[a-z_]+\d{0,3}[a-z_]*|[A-Za-z_]+\d{0,2})$`)
 )
