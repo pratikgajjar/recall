@@ -1,11 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
-	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/klauspost/compress/zstd"
@@ -169,38 +170,86 @@ func TestLuaParityCodexZst(t *testing.T) {
 	}
 }
 
-// goneEntry is a directory entry whose file went away after the listing.
-type goneEntry struct{ name string }
+// Codex moves a rollout while recall scans, after its directory was listed:
+// compressed, decompressed to resume, archived or unarchived. The session is
+// on disk throughout, so the scan must emit it, or --prune drops it. The move
+// runs while the scan emits "sess-first", which both listings put first.
+func TestScanFindsARolloutMovedMidScan(t *testing.T) {
+	const first, moved = "rollout-2026-01-01T10-00-00-first.jsonl", "rollout-2026-05-01T10-00-00-sess-zst-1.jsonl"
+	plain := codexRollout("2026-05-01T10:00:00Z")
+	for _, c := range []struct{ name, from, to string }{
+		{"compress", "live/" + moved, "live/" + moved + ".zst"},
+		{"decompress", "live/" + moved + ".zst", "live/" + moved},
+		{"archive", "live/" + moved, "archived/" + moved},
+		{"unarchive", "archived/" + moved, "live/" + moved},
+	} {
+		for _, kind := range []string{"go", "lua"} {
+			t.Run(c.name+"/"+kind, func(t *testing.T) {
+				root := t.TempDir()
+				live, archived := filepath.Join(root, "live"), filepath.Join(root, "archived")
+				write := func(rel string, plain []byte) {
+					if strings.HasSuffix(rel, ".zst") {
+						plain = zstCompress(t, plain)
+					}
+					if err := os.WriteFile(filepath.Join(root, rel), plain, 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for _, d := range []string{live, archived} {
+					if err := os.Mkdir(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				write("live/"+first, bytes.ReplaceAll(plain, []byte("sess-zst-1"), []byte("sess-first")))
+				write(c.from, plain)
 
-func (g goneEntry) Name() string               { return g.name }
-func (g goneEntry) IsDir() bool                { return false }
-func (g goneEntry) Type() fs.FileMode          { return 0 }
-func (g goneEntry) Info() (fs.FileInfo, error) { return nil, fs.ErrNotExist }
+				var ad StreamingAdapter = &CodexAdapter{Root: live, More: []string{archived}, batchSessions: 1}
+				if kind == "lua" {
+					l := luaAdapterFor(t, "plugins/codex.lua", live)
+					l.man.roots = []string{live, archived}
+					ad = l
+				}
+				seen, done := map[string]bool{}, false
+				err := ad.ScanStream(context.Background(), "", func(ss []Session, _ []Message, _ string) error {
+					for _, s := range ss {
+						seen[s.SourceID] = true
+					}
+					if !done {
+						done = true
+						write(c.to, plain)
+						return os.Remove(filepath.Join(root, c.from))
+					}
+					return nil
+				})
+				if err != nil || !seen["sess-first"] || !seen["sess-zst-1"] {
+					t.Fatalf("seen = %v, %v; want both sessions", seen, err)
+				}
+			})
+		}
+	}
+}
 
-// Codex compresses a rollout while recall walks: the listing has the .jsonl,
-// which is gone, and not the .zst. The scan reads the .zst, or --prune would
-// drop a session still on disk.
-func TestCodexReadsARolloutCompressedMidScan(t *testing.T) {
+// With both forms on disk Codex reads and appends to the plain log only, so
+// the older .zst never replaces it in the index.
+func TestPlainLogWinsOverItsStaleZst(t *testing.T) {
 	root := t.TempDir()
-	name := "rollout-2026-05-01T10-00-00-sess-zst-1.jsonl"
-	if err := os.WriteFile(filepath.Join(root, name+".zst"), zstCompress(t, codexRollout("2026-05-01T10:00:00Z")), 0o644); err != nil {
+	path := filepath.Join(root, "rollout-2026-05-01T10-00-00-sess-zst-1.jsonl")
+	stale := codexRollout("2026-05-01T10:00:00Z")
+	newer := append(append([]byte{}, stale...), []byte(codexMsg("user", "a newer message", "2026-05-01T11:00:00Z")+"\n")...)
+	if err := os.WriteFile(path, newer, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	ad := &CodexAdapter{Root: root}
-	var got []Session
-	nextMap := map[string]fileState{}
-	be := newBatchEmitter(func(ss []Session, _ []Message, _ string) error { got = append(got, ss...); return nil }, func() string { return "" }, 0)
-	if err := ad.scanFile(context.Background(), filepath.Join(root, name), goneEntry{name}, nil, nextMap, be); err != nil {
+	if err := os.WriteFile(path+".zst", zstCompress(t, stale), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := be.flush(); err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 1 || got[0].SourceID != "sess-zst-1" {
-		t.Fatalf("sessions = %+v", got)
-	}
-	if _, ok := nextMap[filepath.Join(root, name+".zst")]; !ok {
-		t.Fatalf("state not saved under the .zst: %v", nextMap)
+	for name, ad := range map[string]Adapter{
+		"go":  &CodexAdapter{Root: root, batchSessions: 1},
+		"lua": luaAdapterFor(t, "plugins/codex.lua", root),
+	} {
+		ss, mm, _, err := ad.Scan(context.Background(), "")
+		if err != nil || len(ss) != 1 || mm[len(mm)-1].Text != "a newer message" {
+			t.Errorf("%s: sessions = %+v, last message = %+v, %v", name, ss, mm[len(mm)-1], err)
+		}
 	}
 }
 

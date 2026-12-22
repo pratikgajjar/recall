@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -78,13 +77,17 @@ func (a *CodexAdapter) ScanStream(ctx context.Context, prev string, emit EmitFun
 	nextMap := map[string]fileState{}
 	be := newBatchEmitter(emit, func() string { return encodeFileCkpt(nextMap) }, a.batchSessions)
 
-	err := a.walk(func(path string, d fs.DirEntry, err error) error {
-		if cErr := ctx.Err(); cErr != nil {
-			return cErr
-		}
-		if err != nil || d.IsDir() {
-			return nil
-		}
+	err := scanTwice(func(fn func(string, fs.DirEntry) error) error {
+		return a.walk(func(path string, d fs.DirEntry, err error) error {
+			if cErr := ctx.Err(); cErr != nil {
+				return cErr
+			}
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			return fn(path, d)
+		})
+	}, func(path string, d fs.DirEntry) error {
 		return a.scanFile(ctx, path, d, prevMap, nextMap, be)
 	})
 	if err != nil {
@@ -100,17 +103,8 @@ func (a *CodexAdapter) scanFile(ctx context.Context, path string, d fs.DirEntry,
 		return nil
 	}
 	st, statErr := d.Info()
-	if statErr != nil && !compressed {
-		// Codex compressed it since the directory was listed: the walk
-		// will not see the .zst, so read that, or --prune drops it.
-		path, compressed = path+".zst", true
-		st, statErr = os.Stat(path)
-	}
 	if statErr != nil {
-		return nil
-	}
-	if _, done := nextMap[path]; done {
-		return nil
+		return nil // moved since it was listed: scanTwice lists again
 	}
 	size, mtime := st.Size(), st.ModTime().UnixNano()
 	prevSt, ok := prevMap[path]
@@ -137,14 +131,6 @@ func (a *CodexAdapter) scanFile(ctx context.Context, path string, d fs.DirEntry,
 	}
 
 	p, e := a.parse(ctx, path, 0, 0, "", true)
-	if errors.Is(e, fs.ErrNotExist) && !compressed {
-		// Compressed between the stat and the open: read the .zst.
-		if zst, zErr := os.Stat(path + ".zst"); zErr == nil {
-			path, compressed = path+".zst", true
-			size, mtime = zst.Size(), zst.ModTime().UnixNano()
-			p, e = a.parse(ctx, path, 0, 0, "", true)
-		}
-	}
 	if e != nil && zstDamaged(e) && p.sessID != "" && len(p.msgs) > 0 {
 		// A .zst cut short (still being written, or damaged): index what
 		// decoded, so prune keeps the session, and save no state, so the

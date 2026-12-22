@@ -743,7 +743,7 @@ func adapterPath(a Adapter) string {
 	case *ClaudeAdapter:
 		return v.Root
 	case *CodexAdapter:
-		return v.Root
+		return strings.Join(v.roots(), ", ")
 	case *PiAdapter:
 		return v.Root
 	case *luaAdapter:

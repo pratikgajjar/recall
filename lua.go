@@ -190,7 +190,8 @@ func (a *luaAdapter) ScanStream(ctx context.Context, prev string, emit EmitFunc)
 	nextMap := map[string]fileState{}
 	be := newBatchEmitter(emit, func() string { return encodeFileCkpt(nextMap) }, a.batchSessions)
 
-	err = a.walkFiles(ctx, func(path string, d fs.DirEntry) error {
+	walk := func(fn func(string, fs.DirEntry) error) error { return a.walkFiles(ctx, fn) }
+	err = scanTwice(walk, func(path string, d fs.DirEntry) error {
 		st, sErr := d.Info()
 		if sErr != nil {
 			return nil

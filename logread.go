@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -67,3 +68,35 @@ func zstDamaged(err error) bool {
 // logName is a log's name without a .zst suffix: plugins name a session
 // after it, and a log compressed in place keeps its id.
 func logName(path string) string { return strings.TrimSuffix(filepath.Base(path), ".zst") }
+
+// supersededZst reports whether path is a .zst whose plain log is also on
+// disk: Codex stopped between writing one and removing the other. The plain
+// log is the live one, which Codex reads and appends to; the .zst is stale.
+func supersededZst(path string) bool {
+	if !zstLog(path) {
+		return false
+	}
+	_, err := os.Stat(strings.TrimSuffix(path, ".zst"))
+	return err == nil
+}
+
+// scanTwice runs visit over the logs walk lists, then over those a second
+// listing adds. A tool can compress, decompress or archive a log while the
+// first listing runs: gone under one name before recall reads it, there under
+// another recall has passed. Without the second listing, --prune drops a
+// session that is still on disk.
+func scanTwice(walk func(fn func(path string, d fs.DirEntry) error) error, visit func(path string, d fs.DirEntry) error) error {
+	visited := map[string]bool{}
+	for range 2 {
+		if err := walk(func(path string, d fs.DirEntry) error {
+			if visited[path] || supersededZst(path) {
+				return nil
+			}
+			visited[path] = true
+			return visit(path, d)
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
