@@ -3,7 +3,7 @@ module github.com/pratikgajjar/recall
 go 1.26.0
 
 require (
-	github.com/bytedance/sonic v1.15.5
+	github.com/bytedance/sonic v1.16.0
 	github.com/goccy/go-json v0.12.0
 	github.com/yuin/gopher-lua v1.1.2
 	modernc.org/sqlite v1.64.0
