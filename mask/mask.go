@@ -581,7 +581,7 @@ var (
 	pemWhole  = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(.*?)-----END [A-Z0-9 ]*PRIVATE KEY`)
 	pemOpen   = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:` +
 		// Header lines, then the body on a new line, or after a space where a key's lines were joined.
-		`(?:` + pemGap + `*(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset|MessageID):(?:[^\r\n\\]|\\[^nr])*?)+` +
+		`(?:` + pemGap + `*(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset|MessageID):(?:[^\r\n\\-]|-{1,4}[^\r\n\\-]|\\[^nr])*?-{0,4})+` + // up to a -----: the next key's
 		`(?:[ \t]*(?:[\r\n]|\\[nr])((?:` + pemGap + `*[A-Za-z0-9+/=]{4,})+)|[ \t]+([A-Za-z0-9+/=]{40,}(?:` + pemGap + `*[A-Za-z0-9+/=]{4,})*))|` +
 		`((?:` + pemGap + `*[A-Za-z0-9+/=]{4,})+))`)
 	pemEnd  = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY`)

@@ -457,23 +457,27 @@ func TestSnippet(t *testing.T) {
 // No text takes long: 60 KB dense with what each pattern starts on.
 func TestLinear(t *testing.T) {
 	for _, unit := range []string{"a:", "a=", "token:a:", "a-", "a.a.", "x=y=", `\"k\":`, "%41", "ghp_a", "sk-ant-a-", "xoxb-", "xoxb-1",
-		"AKIA ", "://a:", "-----BEGIN PRIVATE KEY-----", "basic a ", "--token ", "aGVsbG8gd29ybGQg", made(50, b64, 64) + "\n", "word ", "'+'", "\n", "eyJ", "-u a:", "(-u=a:", ",-u=a:", "{-u=a:{", "|--user=a:", "(-u=", "\"-u\",", "curl -sSu ", "-u \"a ", "--proxy-u", "-sSu", "\x1b[0m", "«", "a/", "password=\"", "cookie: a=", "cookie=", "cookie:a=", "password=a;b", "?key=", `{"password":1`, `\n` + made(50, b64, 76), "a <b> token: " + made(55, alnum, 20) + " ", "curl -b ", "mysql -p", "login a password ", "name: a\nvalue:", "Cookie: a1=b2;", `{"a":[`, `"a",`, "<a>", "password:\n", "eyJ.", `\\/`, `\\\\\\\\`, `password:\\n`, `\\u2265`} {
+		"AKIA ", "://a:", "-----BEGIN PRIVATE KEY-----", "-----BEGIN PRIVATE KEY----- Comment: a a a ", "-----BEGIN PRIVATE KEY-----Version: 1 ", "-----BEGIN PRIVATE KEY-----Hash: a-", "-----BEGIN PRIVATE KEY-----\nHash: a\n", "Comment: a ", "basic a ", "--token ", "aGVsbG8gd29ybGQg", made(50, b64, 64) + "\n", "word ", "'+'", "\n", "eyJ", "-u a:", "(-u=a:", ",-u=a:", "{-u=a:{", "|--user=a:", "(-u=", "\"-u\",", "curl -sSu ", "-u \"a ", "--proxy-u", "-sSu", "\x1b[0m", "«", "a/", "password=\"", "cookie: a=", "cookie=", "cookie:a=", "password=a;b", "?key=", `{"password":1`, `\n` + made(50, b64, 76), "a <b> token: " + made(55, alnum, 20) + " ", "curl -b ", "mysql -p", "login a password ", "name: a\nvalue:", "Cookie: a1=b2;", `{"a":[`, `"a",`, "<a>", "password:\n", "eyJ.", `\\/`, `\\\\\\\\`, `password:\\n`, `\\u2265`} {
 		text := strings.Repeat(unit, 60_000/len(unit))
-		took := time.Hour
-		for try := 0; try < 3 && took > 6*time.Second; try++ { // a busy box is slow once, a bad pattern every time
-			start := time.Now()
-			Text(text, "<masked>")
-			Value("cookie", text, "<masked>")
-			Value("password", text, "<masked>")
-			JSON([]byte(`{"a":[`+text), "<masked>")
-			Snippet("…word «a» b…", text, "<masked>", true)
-			Cut(text, 1, len(text)-1, "<masked>", true)
-			took = min(took, time.Since(start))
-		}
-		if took > 6*time.Second {
-			t.Errorf("60 KB of %q took %v", unit, took)
-		} else {
-			t.Logf("%q %v", unit, took)
+		for name, f := range map[string]func(){
+			"Text":           func() { Text(text, "<masked>") },
+			"Value cookie":   func() { Value("cookie", text, "<masked>") },
+			"Value password": func() { Value("password", text, "<masked>") },
+			"JSON":           func() { JSON([]byte(`{"a":[`+text), "<masked>") },
+			"Snippet":        func() { Snippet("…word «a» b…", text, "<masked>", true) },
+			"Cut":            func() { Cut(text, 1, len(text)-1, "<masked>", true) },
+		} {
+			took := time.Hour
+			for try := 0; try < 3 && took > 6*time.Second; try++ { // a busy box is slow once, a bad pattern every time
+				start := time.Now()
+				f()
+				took = min(took, time.Since(start))
+			}
+			if took > 6*time.Second {
+				t.Errorf("%s of 60 KB of %q took %v", name, unit, took)
+			} else if took > time.Second {
+				t.Logf("%s %q %v", name, unit, took)
+			}
 		}
 	}
 }
@@ -487,7 +491,7 @@ func TestCutKeyWithHeaders(t *testing.T) {
 			"RSA PRIVATE KEY-----" + nl + "Proc-Type: 4,ENCRYPTED" + nl + "DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF" + nl + nl,
 			"PGP PRIVATE KEY BLOCK-----" + nl + "Version: GnuPG v2" + nl + nl,
 			"PGP PRIVATE KEY BLOCK-----" + nl + "Version: GnuPG v2" + nl + "Comment:" + nl + nl,
-			"PGP PRIVATE KEY BLOCK-----" + nl + `Comment: made on HOST\user` + nl + nl,
+			"PGP PRIVATE KEY BLOCK-----" + nl + `Comment: made on HOST\user --- a-` + nl + nl,
 			"PGP PRIVATE KEY BLOCK-----" + nl + nl,
 		} {
 			for _, body := range []string{line, line + nl + line + nl + line[:7]} {
@@ -496,6 +500,10 @@ func TestCutKeyWithHeaders(t *testing.T) {
 				}
 			}
 		}
+	}
+	next := "-----BEGIN RSA PRIVATE KEY----- Proc-Type: 4,ENCRYPTED -----BEGIN RSA PRIVATE KEY----- " + line[:22] + " " + line
+	if got := Text(next, "***"); strings.Contains(got, line[:8]) {
+		t.Errorf("a header read over the next key: %q", got)
 	}
 	for _, prose := range []string{
 		"Note: this is how a key starts",
