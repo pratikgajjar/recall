@@ -437,10 +437,10 @@ makes any text source searchable.
 - **Usage numbers.** Tokens and cost show only what each tool wrote. Claude
   Code, Cursor Agent and plugins that report no usage show estimates (`~`).
   Codex records no cost.
-- **A local request.** For pi sessions, `recall find` also asks
-  `http://127.0.0.1:7717`, where an external session store can serve the
-  sessions it keeps. When nothing answers there, recall goes on without a
-  message. It sends nothing off the machine.
+- **A local request.** For pi sessions, `recall find`, `show` and `open` also
+  ask `http://127.0.0.1:7717`, where an external session store can serve the
+  sessions it keeps. When nothing listens there, recall goes on without a
+  message. By default it sends nothing off the machine.
 - **Platforms.** Release binaries are for macOS and Linux. Windows is not
   built or tested.
 - **Cursor Agent** transcripts have no timestamps, so recall uses the file
