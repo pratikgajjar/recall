@@ -51,10 +51,13 @@ one static Go binary. It does not need CGO.
 ## Quick start
 
 ```bash
-recall index                 # build the index (about 1 minute for 6,000 sessions)
-recall doctor                # show the sources that recall found
-recall find "flaky checkout test" # search
+recall index
+recall doctor
+recall find "flaky checkout test"
 ```
+
+`index` builds the index (about 1 minute for 6,000 sessions), `doctor` shows
+the sources that recall found, and `find` searches them.
 
 ![recall find shows ranked hits from pi, Claude Code and Codex; --context shows the messages around a hit](docs/cli.png)
 
@@ -165,8 +168,8 @@ You can put a flag anywhere on the command line.
 In a pi shell, `find` leaves out the calling session (`PI_SESSION_ID`): its
 own transcript holds the words just typed. Search it with `--in .`.
 
-A first word that is not a command is an error, not a search: `recall read`
-fails and names `recall find read`. A query with spaces still searches.
+A first word that is not a command is an error, not a search: `recall flaky`
+fails and names `recall find flaky`. A query with spaces still searches.
 
 Text output ends with `next:` and `prev:` lines. Each line is a complete
 command for the next page of results.
@@ -200,7 +203,7 @@ Some sessions have thousands of messages. Do not read all of them.
 Each message has a `## N role` header, so each part of a session shows its
 position. Output has limits. A session with more than 200 messages shows the
 outline first. A read stops at 20,000 characters and tells you the next
-range. A tool result stops at 600 characters. Use `--tool-chars 0` to see all
+range. A tool result stops at 600 bytes. Use `--tool-chars 0` to see all
 of it.
 
 ### Tokens and cost
@@ -370,7 +373,7 @@ A plugin does not parse JSON or time itself. Go does this work:
 | `recall.json(bytes)` | The full JSON value as a Lua table |
 | `recall.lines(s)` | An array of lines |
 | `recall.time(s [, fmt])` | Unix milliseconds. `fmt` is `rfc3339`, `unix_ms`, `unix_s` or a Go layout. |
-| `recall.truncate(s, n)` | `s`, cut to `n` bytes |
+| `recall.truncate(s, n)` | `s`, cut to at most `n` bytes, never inside a character |
 
 ### Safety
 
@@ -383,12 +386,12 @@ indexes the other sources.
 
 ### Manage plugins
 
-```bash
-recall plugin list                 # show bundled and installed plugins
-recall plugin install obsidian     # copy a bundled plugin to ~/.recall/plugins
-recall plugin remove obsidian      # delete it and forget what it indexed
-recall plugin test my.lua sample   # show the records that a plugin makes from a file
-```
+| Command | What it does |
+|---|---|
+| `recall plugin list` | Shows bundled and installed plugins. |
+| `recall plugin install obsidian` | Copies a bundled plugin to `~/.recall/plugins`. |
+| `recall plugin remove obsidian` | Deletes it and forgets what it indexed. |
+| `recall plugin test my.lua sample` | Shows the records that a plugin makes from a file. |
 
 Bundled plugins: `obsidian`, `memory`, `claude`, `cursor`, `cursor-agent`, and
 Lua versions of `pi` and `codex`. A plugin with the same `id` as a built-in
@@ -440,14 +443,14 @@ makes any text source searchable.
   Agent need `recall plugin install`. Other agents need a Lua plugin.
 - **Size.** The 6,060-session index above is 1.5 GB. There, a first index or
   `--full` run takes about 70 s.
-- **Usage numbers.** Tokens and cost show only what each tool wrote. Claude
-  Code, Cursor Agent and plugins that report no usage show estimates (`~`).
-  Codex records no cost.
+- **Usage numbers.** Tokens and cost show only what each tool wrote.
+  Sessions with no recorded usage, which includes all Claude Code and Cursor
+  Agent ones, show estimates (`~`). Codex records no cost.
 - **A local request.** For pi sessions, `recall find`, `show` and `open` also
   ask `http://127.0.0.1:7717`, where an external session store can serve the
-  sessions it keeps. When no store has ever answered there, recall goes on
-  without a message. When one that you set or used before does not answer,
-  `find` ends with a note that its sessions were not searched.
+  sessions it keeps. When nothing listens there and no store ever answered,
+  recall goes on without a message. When one that you set or used before does
+  not answer, `find` ends with a note that its sessions were not searched.
   `RECALL_SOVA_URL` (or `SOVA_URL`) sets another address, and
   `RECALL_SOVA_URL=off` turns the request off. By default recall sends nothing
   off the machine.
