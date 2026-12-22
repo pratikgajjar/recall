@@ -23,6 +23,12 @@ recall reads each tool's own files and does not change them. It keeps one
 search index at `~/.recall/index.sqlite`. You can delete the index at any
 time and build it again.
 
+`find` and `show` print `<masked>` in place of a credential: a token by its
+prefix, a private key, an `Authorization` value, a URL password, a random
+value under a name such as `password`, and base64 that decodes to one of
+these. A password that is a plain word is not recognized. The source files
+keep what they hold.
+
 ## Install
 
 Use one of these commands:

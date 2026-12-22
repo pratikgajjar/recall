@@ -15,6 +15,8 @@ import (
 	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
+
+	"github.com/pratikgajjar/recall/mask"
 )
 
 type Index struct {
@@ -648,7 +650,7 @@ func (ix *Index) IngestWithMeta(ctx context.Context, source string, sessions []S
 						return err
 					}
 				}
-				head, tails := splitForIndex(m.Text)
+				head, tails := splitForIndex(hide(m.Text))
 				if head == "" {
 					continue
 				}
@@ -721,7 +723,7 @@ func (ix *Index) IngestWithMeta(ctx context.Context, source string, sessions []S
 					return err
 				}
 			}
-			head, tails := splitForIndex(m.Text)
+			head, tails := splitForIndex(hide(m.Text))
 			if head == "" {
 				continue
 			}
@@ -1476,7 +1478,8 @@ func (ix *Index) searchMatch(ftsQuery string, opts SearchOpts) ([]Hit, error) {
          -1 AS idx, 'title' AS role,
          '['||snippet(sessions_fts, 1, '«', '»', '…', 12)||']' AS snippet,
          bm25(sessions_fts) * 1.4 AS rank,   -- title hits get a small boost
-         COALESCE(s.started_at,0) AS at
+         COALESCE(s.started_at,0) AS at,
+         sessions_fts.title AS head, '' AS tail
     FROM sessions_fts JOIN sessions s ON s.id = sessions_fts.session_pk
    WHERE ` + strings.Join(titleWhere, " AND ")
 	if opts.SessionID != "" {
@@ -1485,14 +1488,15 @@ func (ix *Index) searchMatch(ftsQuery string, opts SearchOpts) ([]Hit, error) {
 	}
 
 	q := `
-SELECT id, source, source_id, project, title, started_at, idx, role, snippet, rank, at FROM (
+SELECT id, source, source_id, project, title, started_at, idx, role, snippet, rank, at, head, tail FROM (
   SELECT s.id AS id, s.source AS source, s.source_id AS source_id,
          COALESCE(s.project,'') AS project, COALESCE(s.title,'') AS title,
          COALESCE(s.started_at,0) AS started_at,
          f.idx AS idx, f.role AS role,
          snippet(messages_fts, -1, '«', '»', '…', 12) AS snippet,
          bm25(messages_fts, 0.0, 0.0, 0.0, 0.0, 1.0, ` + tailWeightSQL + `, 0.0) AS rank,
-         ` + msgTimeSQL + ` AS at
+         ` + msgTimeSQL + ` AS at,
+         f.text AS head, f.tail AS tail
     FROM messages_fts f JOIN sessions s ON s.id = f.session_pk
    WHERE ` + strings.Join(bodyWhere, " AND ") + titleUnion + `
 )
@@ -1527,10 +1531,17 @@ func (ix *Index) scanHitsCounted(rows *sql.Rows, opts SearchOpts) ([]Hit, int, e
 	for rows.Next() {
 		scanned++
 		var h Hit
+		var head, tail string // the row's text: its message's opening, or a later window
 		if err := rows.Scan(&h.SessionID, &h.Source, &h.SourceID, &h.Project, &h.Title,
-			&h.StartedAt, &h.MsgIdx, &h.Role, &h.Snippet, &h.Rank, &h.At); err != nil {
+			&h.StartedAt, &h.MsgIdx, &h.Role, &h.Snippet, &h.Rank, &h.At, &head, &tail); err != nil {
 			return nil, 0, err
 		}
+		if inner, ok := strings.CutPrefix(h.Snippet, "["); ok && h.MsgIdx < 0 { // a title's
+			h.Snippet = "[" + mask.Snippet(strings.TrimSuffix(inner, "]"), head, Masked, false) + "]"
+		} else {
+			h.Snippet = mask.Snippet(h.Snippet, head+tail, Masked, head == "")
+		}
+		h.Title = hide(h.Title)
 		if opts.ExcludeSession != "" && h.SessionID == opts.ExcludeSession {
 			continue
 		}
@@ -1627,13 +1638,14 @@ func (ix *Index) searchPooled(ftsQuery string, opts SearchOpts) ([]Hit, error) {
 		pool = poolMin
 	}
 	q := `
-SELECT id, source, source_id, project, title, started_at, idx, role, snippet, rank, at FROM (
+SELECT id, source, source_id, project, title, started_at, idx, role, snippet, rank, at, head, tail FROM (
   SELECT s.id AS id, s.source AS source, s.source_id AS source_id,
          COALESCE(s.project,'') AS project, COALESCE(s.title,'') AS title,
          COALESCE(s.started_at,0) AS started_at,
          t.idx AS idx, t.role AS role, t.snippet AS snippet, t.rank AS rank,
-         COALESCE(NULLIF(t.at,0), s.started_at, 0) AS at
-    FROM (SELECT f.session_pk AS pk, f.idx AS idx, f.role AS role, f.at AS at,
+         COALESCE(NULLIF(t.at,0), s.started_at, 0) AS at,
+         t.head AS head, t.tail AS tail
+    FROM (SELECT f.session_pk AS pk, f.idx AS idx, f.role AS role, f.at AS at, f.text AS head, f.tail AS tail,
                  snippet(messages_fts, -1, '«', '»', '…', 12) AS snippet,
                  bm25(messages_fts, 0.0, 0.0, 0.0, 0.0, 1.0, ` + tailWeightSQL + `, 0.0) AS rank
             FROM messages_fts f
@@ -1644,8 +1656,8 @@ SELECT id, source, source_id, project, title, started_at, idx, role, snippet, ra
   SELECT s.id, s.source, s.source_id,
          COALESCE(s.project,''), COALESCE(s.title,''),
          COALESCE(s.started_at,0),
-         -1 AS idx, 'title' AS role, t.snippet, t.rank, COALESCE(s.started_at,0)
-    FROM (SELECT sessions_fts.session_pk AS pk,
+         -1 AS idx, 'title' AS role, t.snippet, t.rank, COALESCE(s.started_at,0), t.head, ''
+    FROM (SELECT sessions_fts.session_pk AS pk, sessions_fts.title AS head,
                  '['||snippet(sessions_fts, 1, '«', '»', '…', 12)||']' AS snippet,
                  bm25(sessions_fts) * 1.4 AS rank   -- title hits get a small boost
             FROM sessions_fts
@@ -1733,6 +1745,7 @@ func (ix *Index) recent(opts SearchOpts) ([]Hit, error) {
 		if err := rows.Scan(&h.SessionID, &h.Source, &h.SourceID, &h.Project, &h.Title, &h.StartedAt); err != nil {
 			return nil, err
 		}
+		h.Title = hide(h.Title)
 		hits = append(hits, h)
 	}
 	return hits, rows.Err()

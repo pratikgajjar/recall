@@ -15,6 +15,7 @@ import (
 
 	"github.com/bytedance/sonic"
 	"github.com/pratikgajjar/recall/index"
+	"github.com/pratikgajjar/recall/mask"
 	lua "github.com/yuin/gopher-lua"
 )
 
@@ -1118,7 +1119,7 @@ func runPluginTest(args []string) error {
 			fmt.Printf("  … and %d more\n", len(msgs)-12)
 			break
 		}
-		t := index.ClipUTF8(m.Text, 100)
+		t := index.ClipUTF8(mask.Text(index.ClipUTF8(m.Text, 4000), index.Masked), 100)
 		fmt.Printf("  [%d] %-9s %s\n", m.Idx, m.Role, strings.ReplaceAll(t, "\n", " "))
 	}
 	return nil
