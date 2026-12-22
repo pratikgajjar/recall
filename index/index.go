@@ -1505,19 +1505,35 @@ func (ix *Index) searchMatch(ctx context.Context, ftsQuery string, opts SearchOp
 	}
 	of = append([]string{"sessions_fts MATCH ?"}, of...)
 
-	// A filtered search picks its pool in the order it shows, the tiebreak too.
-	// One of everything has the most matches: there bm25 alone picks it.
+	one := "0" // what the second look keeps one row of; naming a message reads its row
+	matches := func(where string) string {
+		return `
+  SELECT f.rowid AS id, ` + one + ` AS one, ` + ix.rowSession + ` AS pk, bm25(messages_fts, 0.0, 0.0, 0.0, 0.0, 1.0, ` + tailWeightSQL + `, 0.0) AS rank
+    FROM messages_fts f
+   WHERE messages_fts MATCH ? AND f.rowid >= ?` + where
+	}
+	const started = "COALESCE((SELECT started_at FROM sessions WHERE id = pk), 0)"
+	// The pool: the best rows, in the order they are shown. A search of
+	// everything has the most matches, so there bm25 alone picks it.
 	place := "rank"
 	if filtered {
-		place = "rank - COALESCE((SELECT started_at FROM sessions WHERE id = pk), 0) / 1.0e13"
+		place = "rank - " + started + " / 1.0e13"
 	}
-	q := `
-WITH top AS MATERIALIZED (
-  SELECT id, rank, ` + place + ` AS place FROM (
-    SELECT f.rowid AS id, ` + ix.rowSession + ` AS pk, bm25(messages_fts, 0.0, 0.0, 0.0, 0.0, 1.0, ` + tailWeightSQL + `, 0.0) AS rank
-      FROM messages_fts f
-     WHERE messages_fts MATCH ? AND f.rowid >= ?` + rows + `)
-   ORDER BY place, id DESC LIMIT ?)
+	pool := `
+WITH top AS MATERIALIZED (SELECT id, ` + place + ` AS place, rank FROM (` + matches(rows) + `)
+   ORDER BY place, id DESC LIMIT ?)`
+	// Where the pool leaves the page short, or with a title placed after the
+	// pool's last row: the best row inside the window of each session, or of
+	// each message inside one session. As many of those as the page holds are
+	// the answer, so nothing needs a third look.
+	if one = ix.rowSession; opts.SessionID != "" {
+		one = "f.idx"
+	}
+	best := `
+WITH m AS MATERIALIZED (` + matches(rows+strings.ReplaceAll(said, "s.started_at", started)) + `),
+top AS MATERIALIZED (SELECT id, MIN(rank - ` + started + ` / 1.0e13) AS place, rank FROM m
+   GROUP BY one ORDER BY place, id DESC LIMIT ?)`
+	show := `
 SELECT id, source, source_id, project, title, started_at, idx, role, snippet, rank, at, head, tail, day FROM (
   SELECT s.id AS id, s.source AS source, s.source_id AS source_id,
          COALESCE(s.project,'') AS project, COALESCE(s.title,'') AS title,
@@ -1544,29 +1560,23 @@ SELECT id, source, source_id, project, title, started_at, idx, role, snippet, ra
 )
 ORDER BY (rank * 1.0) - (started_at / 1.0e13) ASC`
 	body := withDays(ftsQuery, opts)
-	// Rows collapse to one hit per session, and a pool can be dominated by a
-	// handful of talkative sessions: a search for 15 came back with 6 while 30
-	// other sessions matched every term. A time window can leave out all of it.
-	// So look deeper while the page is short, or holds a title placed after the
-	// pool's last: an unread message may be better. A filtered search goes on until
-	// the matches run out; one of everything stops where more is not worth it.
-	for pool, attempt := max(limit*poolFactor, poolMin), 0; ; pool, attempt = pool*poolGrowthFactor, attempt+1 {
-		args := slices.Concat([]any{body, opts.minRowid}, rowArgs, []any{pool, body}, saidArgs, []any{ftsQuery}, ofArgs)
-		res, err := ix.db.QueryContext(ctx, q, args...)
+	look := func(top string, topArgs []any, size int) ([]Hit, ranked, error) {
+		args := slices.Concat([]any{body, opts.minRowid}, topArgs, []any{size, body}, saidArgs, []any{ftsQuery}, ofArgs)
+		res, err := ix.db.QueryContext(ctx, top+show, args...)
 		if err != nil {
-			return nil, err
+			return nil, ranked{}, err
 		}
-		hits, top, err := ix.scanHits(res, opts)
-		res.Close()
-		if err != nil {
-			return nil, err
-		}
-		page := hits[:min(limit, len(hits))]
-		full := len(page) == limit && !slices.ContainsFunc(page, func(h Hit) bool { return h.Rank-float64(h.StartedAt)/1.0e13 > top.last })
-		if full || top.size < pool || !filtered && attempt >= poolGrowthSteps {
-			return page, nil
-		}
+		defer res.Close()
+		return ix.scanHits(res, opts)
 	}
+	size := max(limit*poolFactor, poolMin)
+	hits, top, err := look(pool, rowArgs, size)
+	page := hits[:min(limit, len(hits))]
+	if err != nil || top.size < size || len(page) == limit && !slices.ContainsFunc(page, func(h Hit) bool { return h.Rank-float64(h.StartedAt)/1.0e13 > top.last }) {
+		return page, err
+	}
+	hits, _, err = look(best, slices.Concat(rowArgs, saidArgs), limit)
+	return hits[:min(limit, len(hits))], err
 }
 
 // ranked is the pool of matches a search ranked: how many, and the last place.

@@ -76,13 +76,6 @@ const (
 // only to keep a pasted megabyte out of memory.
 const IndexTextMax = maxChunks * ExcerptMax
 
-// When per-session collapsing leaves a search short of what was asked for, the
-// pool is widened and read again.
-const (
-	poolGrowthFactor = 4
-	poolGrowthSteps  = 2
-)
-
 // bigSessionThreshold is the message count past which an unsliced transcript
 // request is answered with an outline instead: reading a 30,000-message session
 // whole is never what anyone meant.
