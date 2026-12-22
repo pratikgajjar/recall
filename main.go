@@ -75,7 +75,7 @@ EXAMPLES
   recall find "remote chat"                            # all sources, all repos
   recall find "remote chat" --repo ~/code/acme-api     # one project
   recall find "remote chat" --tag source:pi --since 30d
-  recall show pi:019ed75b-… --range 120:140
+  recall show pi:019f5c10-… --range 120:140
 
 DATA
   index    ~/.recall/index.sqlite   (disposable — rebuild any time)

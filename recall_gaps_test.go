@@ -15,9 +15,9 @@ import (
 // never walked, so `recall show pi:<id>` said "not found".
 func TestPiSubagentSessionsIndexed(t *testing.T) {
 	root, subs := t.TempDir(), t.TempDir()
-	writeLines(t, filepath.Join(subs, "1b54d6", "session.jsonl"),
-		piSession("sub-1", "/work/mirror", "2026-12-02T02:07:16Z"),
-		piMsg("user", "watch the security channel", "2026-12-02T02:07:20Z"),
+	writeLines(t, filepath.Join(subs, "a1b2c3", "session.jsonl"),
+		piSession("sub-1", "/work/web", "2026-12-05T09:00:00Z"),
+		piMsg("user", "count the walruses", "2026-12-05T09:00:01Z"),
 	)
 	ad := &PiAdapter{Root: root, More: []string{subs}}
 	if !ad.Available() {
@@ -46,7 +46,7 @@ func TestPiCustomMessageIndexedAsUser(t *testing.T) {
 	writeLines(t, piPath(root, "sess-cm"),
 		piSession("sess-cm", "/work/web", "2026-12-05T08:00:00Z"),
 		piMsg("user", "start", "2026-12-05T08:00:01Z"),
-		`{"type":"custom_message","customType":"sova-slack","content":"pratik: we should not use UTC here","display":true,"timestamp":"2026-12-05T08:01:00Z"}`,
+		`{"type":"custom_message","customType":"sova-slack","content":"sam: we should not use tabs here","display":true,"timestamp":"2026-12-05T08:01:00Z"}`,
 		`{"type":"custom_message","customType":"hidden","content":"invisible","display":false,"timestamp":"2026-12-05T08:02:00Z"}`,
 	)
 	_, msgs, _, err := (&PiAdapter{Root: root}).Scan(context.Background(), "")
@@ -55,7 +55,7 @@ func TestPiCustomMessageIndexedAsUser(t *testing.T) {
 	}
 	var cm *Message
 	for i := range msgs {
-		if strings.Contains(msgs[i].Text, "should not use UTC") {
+		if strings.Contains(msgs[i].Text, "should not use tabs") {
 			cm = &msgs[i]
 		}
 		if strings.Contains(msgs[i].Text, "invisible") {
@@ -77,8 +77,8 @@ func TestPiCustomMessageIndexedAsUser(t *testing.T) {
 // text has to be in the indexed message, whether sent directly or from
 // codemode JavaScript.
 func TestToolCallSentTextIndexed(t *testing.T) {
-	say := json.RawMessage(`{"to":"https://x.slack.com/archives/D1/p1","text":"The report moves to 7:00 AM PT for the one read-only pull"}`)
-	if got := index.ToolCallText("mcp__s__say", say); !strings.Contains(got, "report moves to 7:00 AM PT") {
+	say := json.RawMessage(`{"to":"https://x.slack.com/archives/D1/p1","text":"The picnic starts at 1:00 PM PT by the old lighthouse"}`)
+	if got := index.ToolCallText("mcp__s__say", say); !strings.Contains(got, "picnic starts at 1:00 PM PT") {
 		t.Errorf("say text missing: %q", got)
 	}
 	code, _ := json.Marshal(map[string]string{"code": "await tools.mcp__s__say({action: \"post\", to: \"C1\", text: \"Deploy is done.\\nNext: \\\"canary\\\"\"});\n" +
@@ -96,7 +96,7 @@ func TestToolCallSentTextIndexed(t *testing.T) {
 		`{"type":"message","timestamp":"2026-12-05T12:30:02Z","message":{"role":"assistant","content":[{"type":"toolCall","name":"mcp__s__say","arguments":`+string(say)+`}]}}`,
 	)
 	_, msgs, _, err := (&PiAdapter{Root: root}).Scan(context.Background(), "")
-	if err != nil || len(msgs) != 1 || !strings.Contains(msgs[0].Text, "[tool:mcp__s__say] The report moves to 7:00 AM PT") {
+	if err != nil || len(msgs) != 1 || !strings.Contains(msgs[0].Text, "[tool:mcp__s__say] The picnic starts at 1:00 PM PT") {
 		t.Fatalf("pi did not index the post: %v %+v", err, msgs)
 	}
 }
