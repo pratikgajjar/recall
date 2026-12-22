@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -74,7 +75,12 @@ func (a *CodexAdapter) Scan(ctx context.Context, prev string) ([]Session, []Mess
 
 func (a *CodexAdapter) ScanStream(ctx context.Context, prev string, emit EmitFunc) error {
 	prevMap := parseFileCkpt(prev)
-	nextMap := map[string]fileState{}
+	if _, ok := prevMap[ownIDs]; !ok {
+		if err := a.dropMisfiled(ctx, prevMap); err != nil {
+			return err
+		}
+	}
+	nextMap := map[string]fileState{ownIDs: {}}
 	be := newBatchEmitter(emit, func() string { return encodeFileCkpt(nextMap) }, a.batchSessions)
 
 	logs := newSessionLogs(be, prevMap, nextMap, func(path string) (logRead, error) { return a.readWhole(ctx, path) })
@@ -129,6 +135,72 @@ func (a *CodexAdapter) scanFile(ctx context.Context, path string, d fs.DirEntry,
 	}
 	return logs.replace(path)
 }
+
+// ownIDs, a key no path can be, marks a checkpoint made since dropMisfiled ran.
+// An older recall, which can misfile a log again, writes one without it.
+const ownIDs = "own-ids"
+
+// dropMisfiled forgets the state of every log of a session that can hold a
+// fork's messages. Up to v0.15.2 a fork's log was indexed under its parent's
+// id. The fork's own state shows that, but it can be missing: v0.15.1 and older
+// forgot an archived or compressed log, no version keeps a damaged one's, and
+// a stopped scan loses those it did not reach. So the headers of the logs on
+// disk count too: each after the first names a session the log was filed under.
+func (a *CodexAdapter) dropMisfiled(ctx context.Context, prev map[string]fileState) error {
+	bad := map[string]bool{}
+	for p, st := range prev {
+		if st.SID != "" && !nameHolds(p, st.SID) {
+			bad[st.SID] = true
+		}
+	}
+	if len(prev) > 0 {
+		if err := a.walk(func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return ctx.Err()
+			}
+			if _, ok := codexLogName(d.Name()); ok {
+				for _, id := range repeatedHeaders(ctx, path) {
+					bad[id] = true
+				}
+			}
+			return ctx.Err()
+		}); err != nil {
+			return err
+		}
+	}
+	maps.DeleteFunc(prev, func(_ string, st fileState) bool { return bad[st.SID] })
+	return nil
+}
+
+// repeatedHeaders lists the ids, but the log's own, in the headers a log holds
+// before its first message.
+func repeatedHeaders(ctx context.Context, path string) []string {
+	src, done, err := openLog(path, 0)
+	if err != nil {
+		return nil
+	}
+	defer done()
+	own, ids := "", []string(nil)
+	_, _ = scanLines(ctx, src, func(line []byte) error {
+		var ev CodexEvent
+		if JSONUnmarshal(line, &ev) != nil {
+			return nil
+		}
+		switch id := ev.Payload.ID; {
+		case ev.Type == "response_item":
+			return io.EOF
+		case ev.Type != "session_meta" || id == "" || id == own:
+		case own == "":
+			own = id
+		default:
+			ids = append(ids, id)
+		}
+		return nil
+	})
+	return ids
+}
+
+func nameHolds(path, sid string) bool { return strings.Contains(logName(path), sid) }
 
 // readWhole reads a rollout from its start.
 func (a *CodexAdapter) readWhole(ctx context.Context, path string) (logRead, error) {
@@ -208,7 +280,12 @@ func (a *CodexAdapter) parse(ctx context.Context, path string, startOffset int64
 		ts := index.ParseTime(ev.Timestamp)
 		switch ev.Type {
 		case "session_meta":
+			// The first header is the log's own. A fork's or subagent's log
+			// repeats its parent's after it, with the history it starts from.
 			if ev.Payload.ID != "" {
+				if res.sessID != "" && res.sessID != ev.Payload.ID {
+					return nil
+				}
 				res.sessID = ev.Payload.ID
 			}
 			if ev.Payload.CWD != "" {
