@@ -1,3 +1,11 @@
+// Package index is recall's search index as a library: sessions of messages in
+// one SQLite file, searched by words with BM25. A program that has its own
+// messages can index and search them without recall's command or its readers.
+//
+// The index is a cache. The messages stay their owner's: delete the file and
+// ingest them again. Open brings an older file up to date and refuses one a newer
+// recall wrote (ErrNewerSchema). Writers take turns; readers may read
+// meanwhile. What a search returns has its credentials masked (package mask).
 package index
 
 import (
