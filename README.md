@@ -407,6 +407,18 @@ build. Tests check that the Lua versions of `pi`, `claude`, `codex` and
 See [`plugins/`](plugins/) for examples and
 [`architecture.md`](architecture.md) for the full contract.
 
+## Use it from Go
+
+Two packages work without the command:
+
+- [`index`](https://pkg.go.dev/github.com/pratikgajjar/recall/index): the search
+  index, for messages you ingest yourself.
+- [`mask`](https://pkg.go.dev/github.com/pratikgajjar/recall/mask): hides
+  credentials in text someone else will read.
+
+Each has a runnable example (`index/example_test.go`, `mask/example_test.go`).
+Before v1 their API may change in a minor version.
+
 ## Design
 
 - **Read-only.** The source files stay the source of truth.
