@@ -13,6 +13,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -23,7 +24,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 
 	"github.com/pratikgajjar/recall/mask"
 )
@@ -102,8 +104,45 @@ func Open(path string) (*Index, error) {
 	return opened(db), nil
 }
 
+// openReader opens an index to read. Under WAL even a reader makes files beside
+// the index, so where it may not (a sandbox, a read-only disk) SQLite can't open
+// one that no writer has open. Such a file does not change: immutable reads it
+// as it is.
+func openReader(path string) (*sql.DB, error) {
+	dsn := indexDSN(path, true)
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	_, err = readVersion(db)
+	var refused *sqlite.Error
+	if !errors.As(err, &refused) || refused.Code()&0xff != sqlite3.SQLITE_CANTOPEN && refused.Code()&0xff != sqlite3.SQLITE_READONLY {
+		return db, nil
+	}
+	if _, err := os.Stat(path); err != nil {
+		return db, nil // no index: say so as ever
+	}
+	db.Close()
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	uri := url.URL{Scheme: "file", Path: abs}
+	return sql.Open("sqlite", uri.String()+strings.TrimPrefix(dsn, path)+"&immutable=1")
+}
+
+// readVersion is the index's schema version, or "" for one older than versions.
+func readVersion(db *sql.DB) (string, error) {
+	var v string
+	err := db.QueryRow(`SELECT v FROM meta WHERE k='schema_version'`).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) || err != nil && strings.Contains(err.Error(), "no such table") {
+		err = nil
+	}
+	return v, err
+}
+
 func OpenRead(path string) (*Index, error) {
-	db, err := sql.Open("sqlite", indexDSN(path, true))
+	db, err := openReader(path)
 	if err != nil {
 		return nil, err
 	}
@@ -112,8 +151,11 @@ func OpenRead(path string) (*Index, error) {
 	// wrong data (e.g. snippet column indices shift), so refuse rather than lie.
 	// Write opens migrate on open, so this only trips after a binary
 	// upgrade before the first reindex.
-	var v string
-	_ = db.QueryRow(`SELECT v FROM meta WHERE k='schema_version'`).Scan(&v)
+	v, err := readVersion(db)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
 	if v != schemaVersion {
 		db.Close()
 		if newerSchema(v) {
