@@ -13,6 +13,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -23,7 +24,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 
 	"github.com/pratikgajjar/recall/mask"
 )
@@ -34,6 +36,7 @@ type Index struct {
 	// msg_ranges, or from the row itself where the index has no
 	// idx_msg_ranges_lo yet (the next write open adds it).
 	rowSession string
+	release    func() // lets writers in again after Close; nil when none were kept out
 }
 
 // opened is the index on db, its schema checked.
@@ -102,20 +105,87 @@ func Open(path string) (*Index, error) {
 	return opened(db), nil
 }
 
+// openReader opens an index to read. Under WAL even a reader makes files beside
+// the index, so where it may not (a sandbox, a read-only disk) SQLite can't open
+// one that no writer has open. Such a file is read as unchanging (immutable),
+// and release then lets writers in again: SQLite takes no locks on an immutable
+// file, so a writer beside such a reader gives it wrong rows or "malformed".
+func openReader(path string) (db *sql.DB, release func(), err error) {
+	dsn := indexDSN(path, true)
+	for deadline := time.Now().Add(sqliteBusyTimeout * time.Millisecond); ; time.Sleep(50 * time.Millisecond) {
+		db, err = sql.Open("sqlite", dsn)
+		if err != nil {
+			return nil, nil, err
+		}
+		var refused *sqlite.Error
+		if _, err = readVersion(db); !errors.As(err, &refused) || refused.Code()&0xff != sqlite3.SQLITE_CANTOPEN && refused.Code()&0xff != sqlite3.SQLITE_READONLY {
+			return db, func() {}, nil
+		}
+		db.Close()
+		if _, gone := os.Stat(path); gone != nil {
+			return nil, nil, err
+		}
+		release, busy := holdOffWriters(path)
+		if release != nil {
+			// Rows only the WAL has, left by a writer that died: immutable
+			// would skip them without a word.
+			if wal, statErr := os.Stat(path + "-wal"); statErr == nil && wal.Size() > 0 {
+				release()
+				return nil, nil, fmt.Errorf("the last write to the index did not finish; run `recall index` where it may write: %w", err)
+			}
+			abs, absErr := filepath.Abs(path)
+			if absErr != nil {
+				release()
+				return nil, nil, absErr
+			}
+			uri := url.URL{Scheme: "file", Path: abs}
+			db, err = sql.Open("sqlite", uri.String()+strings.TrimPrefix(dsn, path)+"&immutable=1")
+			if err != nil {
+				release()
+				return nil, nil, err
+			}
+			return db, release, nil
+		}
+		// A writer is starting or ending: once it has the index open, the
+		// files a reader needs are there.
+		if !busy || time.Now().After(deadline) {
+			return nil, nil, err
+		}
+	}
+}
+
+// readVersion is the index's schema version, or "" for one older than versions.
+func readVersion(db *sql.DB) (string, error) {
+	var v string
+	err := db.QueryRow(`SELECT v FROM meta WHERE k='schema_version'`).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) || err != nil && strings.Contains(err.Error(), "no such table") {
+		err = nil
+	}
+	return v, err
+}
+
 func OpenRead(path string) (*Index, error) {
-	db, err := sql.Open("sqlite", indexDSN(path, true))
+	db, release, err := openReader(path)
 	if err != nil {
 		return nil, err
 	}
+	ok := false
+	defer func() {
+		if !ok {
+			db.Close()
+			release()
+		}
+	}()
 	// A read handle is query_only, so it can't run migrateSchema (which DROPs/
 	// ALTERs). Guard instead: a stale on-disk schema would make queries return
 	// wrong data (e.g. snippet column indices shift), so refuse rather than lie.
 	// Write opens migrate on open, so this only trips after a binary
 	// upgrade before the first reindex.
-	var v string
-	_ = db.QueryRow(`SELECT v FROM meta WHERE k='schema_version'`).Scan(&v)
+	v, err := readVersion(db)
+	if err != nil {
+		return nil, err
+	}
 	if v != schemaVersion {
-		db.Close()
 		if newerSchema(v) {
 			return nil, fmt.Errorf("%w (v%s); this build understands v%s — upgrade recall."+
 				" Rebuilding here would downgrade an index other tools may be sharing",
@@ -127,7 +197,10 @@ func OpenRead(path string) (*Index, error) {
 		}
 		return nil, fmt.Errorf("index schema is outdated (%s, want v%s) — run `recall index` to rebuild", have, schemaVersion)
 	}
-	return opened(db), nil
+	ok = true
+	ix := opened(db)
+	ix.release = release
+	return ix, nil
 }
 
 // schemaVersion bumps when the on-disk schema changes in a way bootstrap can't
@@ -1976,7 +2049,13 @@ func (ix *Index) ModelStats(opts SearchOpts) ([]ModelRow, error) {
 	return out, rows.Err()
 }
 
-func (ix *Index) Close() error { return ix.db.Close() }
+func (ix *Index) Close() error {
+	err := ix.db.Close()
+	if ix.release != nil {
+		ix.release()
+	}
+	return err
+}
 
 func (ix *Index) LookupSession(id string) (*Session, error) {
 	var s Session
