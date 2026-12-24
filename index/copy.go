@@ -81,7 +81,8 @@ func copySettled(from, to [2]string) error {
 	return nil
 }
 
-func copyFile(from, to string) error {
+// copyFile is a variable so that a test can write to the index halfway through.
+var copyFile = func(from, to string) error {
 	in, err := os.Open(from)
 	if err != nil {
 		return err

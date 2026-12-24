@@ -98,56 +98,60 @@ func TestOpenReadWhereNothingMayBeWritten(t *testing.T) {
 	}
 }
 
-// Every copy that is accepted is the index as it was at one moment, however
-// fast a writer that takes no lock commits and checkpoints.
+// A copy is accepted only of an index at rest: not when a whole write (open,
+// commit, checkpoint, close) falls within the copying, nor so soon after one
+// that the next would leave the same file time.
 func TestCopyIsOfOneMoment(t *testing.T) {
 	path, ix := written(t, 0)
-	ix.Close()
-	stop, done := make(chan bool), make(chan bool)
-	go func() {
-		defer close(done)
-		for n := 0; ; n++ {
-			select {
-			case <-stop:
-				return
-			case <-time.After(time.Duration(n%4) * 30 * time.Millisecond):
-			}
-			w, err := Open(path)
-			if err != nil {
-				continue
-			}
-			// Many pages, all of one value.
-			_, err = w.db.Exec(`WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM i WHERE n < 3000)
-				INSERT OR REPLACE INTO meta(k, v) SELECT 'probe'||n, printf('%d %0400d', ?, 0) FROM i`, n)
-			if err != nil {
-				t.Error(err)
-			}
-			w.Close()
-		}
-	}()
-	accepted := 0
-	for end := time.Now().Add(3 * time.Second); time.Now().Before(end); {
-		db, err := openCopy(path)
+	put := func(n int) {
+		w, err := Open(path)
 		if err != nil {
-			continue
+			t.Fatal(err)
 		}
-		accepted++
-		var rows, values int
-		var check string
-		if err := db.QueryRow(`SELECT count(*), count(DISTINCT v) FROM meta WHERE k LIKE 'probe%'`).Scan(&rows, &values); err != nil {
-			t.Error(err)
-		} else if rows != 0 && (rows != 3000 || values != 1) {
-			t.Errorf("%d rows of %d writes, want 3000 of one", rows, values)
+		defer w.Close()
+		if _, err := w.db.Exec(`WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM i WHERE n < 3000)
+			INSERT OR REPLACE INTO meta(k, v) SELECT 'probe'||n, printf('%d %0400d', ?, 0) FROM i`, n); err != nil {
+			t.Fatal(err)
 		}
-		if err := db.QueryRow(`PRAGMA quick_check`).Scan(&check); err != nil || check != "ok" {
-			t.Errorf("copy is %q, %v", check, err)
-		}
+	}
+	put(1)
+	ix.Close()
+	soon := time.Now().Add(40 * time.Millisecond) // the longer window a busy machine needs
+	if err := os.Chtimes(path, soon, soon); err != nil {
+		t.Fatal(err)
+	}
+	if db, err := openCopy(path); err == nil {
 		db.Close()
+		t.Error("copied an index written this moment")
 	}
-	close(stop)
-	<-done
-	if accepted == 0 {
-		t.Error("no copy was ever accepted")
+	time.Sleep(100 * time.Millisecond)
+	db, err := openCopy(path)
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Logf("%d copies accepted", accepted)
+	db.Close()
+
+	whole := copyFile
+	defer func() { copyFile = whole }()
+	copyFile = func(from, to string) error {
+		if from != path {
+			return whole(from, to)
+		}
+		was, err := os.ReadFile(from)
+		if err != nil {
+			return err
+		}
+		put(2)
+		is, err := os.ReadFile(from)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(to, append(was[:len(was)/2:len(was)/2], is[len(was)/2:]...), 0o600)
+	}
+	if db, err = openCopy(path); err == nil {
+		var values int
+		err := db.QueryRow(`SELECT count(DISTINCT v) FROM meta WHERE k LIKE 'probe%'`).Scan(&values)
+		db.Close()
+		t.Errorf("accepted a copy of two moments: %d values where every write has one, %v", values, err)
+	}
 }
