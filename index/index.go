@@ -13,7 +13,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -36,7 +35,7 @@ type Index struct {
 	// msg_ranges, or from the row itself where the index has no
 	// idx_msg_ranges_lo yet (the next write open adds it).
 	rowSession string
-	release    func() // lets writers in again after Close; nil when none were kept out
+	done       func() // lets go of a reader's private copy; nil for a writer
 }
 
 // opened is the index on db, its schema checked.
@@ -60,6 +59,10 @@ const (
 // WAL and grabs its lock up front (_txlock=immediate); readers are query_only so
 // a search can never take a write lock — under WAL it never blocks the writer.
 func indexDSN(path string, readOnly bool) string {
+	return path + "?" + dsnParams(readOnly)
+}
+
+func dsnParams(readOnly bool) string {
 	pragmas := []string{
 		"synchronous(NORMAL)",
 		"temp_store(MEMORY)",
@@ -81,7 +84,7 @@ func indexDSN(path string, readOnly bool) string {
 	for _, p := range pragmas {
 		params = append(params, "_pragma="+p)
 	}
-	return path + "?" + strings.Join(params, "&")
+	return strings.Join(params, "&")
 }
 
 func Open(path string) (*Index, error) {
@@ -105,15 +108,15 @@ func Open(path string) (*Index, error) {
 	return opened(db), nil
 }
 
-// openReader opens an index to read. Under WAL even a reader makes files beside
-// the index, so where it may not (a sandbox, a read-only disk) SQLite can't open
-// one that no writer has open. Such a file is read as unchanging (immutable),
-// and release then lets writers in again: SQLite takes no locks on an immutable
-// file, so a writer beside such a reader gives it wrong rows or "malformed".
-func openReader(path string) (db *sql.DB, release func(), err error) {
-	dsn := indexDSN(path, true)
-	for deadline := time.Now().Add(sqliteBusyTimeout * time.Millisecond); ; time.Sleep(50 * time.Millisecond) {
-		db, err = sql.Open("sqlite", dsn)
+// openReader opens an index to read, and returns what to do after it closes.
+// Under WAL even a reader makes files beside the index, so where it may not (a
+// sandbox, a read-only disk) SQLite can't open one that no writer has open.
+// That one is read from a private copy: opening it as immutable would give
+// wrong rows once a writer starts, and a lock to stop writers would let one
+// paused search stop all indexing.
+func openReader(path string) (*sql.DB, func(), error) {
+	for began := time.Now(); ; time.Sleep(50 * time.Millisecond) {
+		db, err := sql.Open("sqlite", indexDSN(path, true))
 		if err != nil {
 			return nil, nil, err
 		}
@@ -125,31 +128,21 @@ func openReader(path string) (db *sql.DB, release func(), err error) {
 		if _, gone := os.Stat(path); gone != nil {
 			return nil, nil, err
 		}
-		release, busy := holdOffWriters(path)
-		if release != nil {
-			// Rows only the WAL has, left by a writer that died: immutable
-			// would skip them without a word.
-			if wal, statErr := os.Stat(path + "-wal"); statErr == nil && wal.Size() > 0 {
-				release()
-				return nil, nil, fmt.Errorf("the last write to the index did not finish; run `recall index` where it may write: %w", err)
-			}
-			abs, absErr := filepath.Abs(path)
-			if absErr != nil {
-				release()
-				return nil, nil, absErr
-			}
-			uri := url.URL{Scheme: "file", Path: abs}
-			db, err = sql.Open("sqlite", uri.String()+strings.TrimPrefix(dsn, path)+"&immutable=1")
-			if err != nil {
-				release()
-				return nil, nil, err
-			}
-			return db, release, nil
+		db, done, copyErr := openCopy(path)
+		if copyErr == nil {
+			return db, done, nil
 		}
-		// A writer is starting or ending: once it has the index open, the
-		// files a reader needs are there.
-		if !busy || time.Now().After(deadline) {
-			return nil, nil, err
+		// A writer at work soon makes the files a reader needs. One that died
+		// does not.
+		wait := time.Duration(0)
+		switch {
+		case errors.Is(copyErr, errChanged):
+			wait = sqliteBusyTimeout * time.Millisecond
+		case errors.Is(copyErr, errUnfinished):
+			wait = time.Second
+		}
+		if time.Since(began) >= wait {
+			return nil, nil, fmt.Errorf("%w; reading a copy: %w", err, copyErr)
 		}
 	}
 }
@@ -165,7 +158,7 @@ func readVersion(db *sql.DB) (string, error) {
 }
 
 func OpenRead(path string) (*Index, error) {
-	db, release, err := openReader(path)
+	db, done, err := openReader(path)
 	if err != nil {
 		return nil, err
 	}
@@ -173,7 +166,7 @@ func OpenRead(path string) (*Index, error) {
 	defer func() {
 		if !ok {
 			db.Close()
-			release()
+			done()
 		}
 	}()
 	// A read handle is query_only, so it can't run migrateSchema (which DROPs/
@@ -199,7 +192,7 @@ func OpenRead(path string) (*Index, error) {
 	}
 	ok = true
 	ix := opened(db)
-	ix.release = release
+	ix.done = done
 	return ix, nil
 }
 
@@ -2051,8 +2044,8 @@ func (ix *Index) ModelStats(opts SearchOpts) ([]ModelRow, error) {
 
 func (ix *Index) Close() error {
 	err := ix.db.Close()
-	if ix.release != nil {
-		ix.release()
+	if ix.done != nil {
+		ix.done()
 	}
 	return err
 }
