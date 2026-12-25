@@ -382,6 +382,8 @@ func form(word bool, re string, starts ...string) shape {
 
 var shapes = []shape{
 	// GitHub: whole though broken in two, or of any length, such as a cut one.
+	// An app's token is its id and a JWT, whose last part is no use alone.
+	form(false, `ghs_\d+_eyJ(?:(?:`+brk+`?[\w-])*\.){0,2}[\w-]*`, "ghs_"),
 	form(false, fixed(`gh[pousr]_`, `[A-Za-z0-9]`, `36`)+`|gh[pousr]_[A-Za-z0-9]{10,}(?:[._-][\w-]{10,})*`, "ghp_", "gho_", "ghu_", "ghs_", "ghr_"),
 	form(false, fixed(`github_pat_`, `\w`, `82`)+`|github_pat_\w{10,}`, "github_pat_"),
 	// Slack: tokens, app tokens, and a webhook, whose path is its secret.
@@ -409,6 +411,18 @@ var shapes = []shape{
 	form(true, `xai-[A-Za-z0-9]{20,}`, "xai-"),
 	form(true, `SG\.[\w-]{16,}\.[\w-]{16,}`, "SG."),
 	form(true, `ntn_[A-Za-z0-9]{20,}`, "ntn_"),
+	form(true, `sk_(?:car_\w{16,}|[0-9a-f]{40,})`, "sk_"), // two voice vendors
+	form(true, `fc-[0-9a-f]{24,}`, "fc-"),                 // Firecrawl
+	form(true, `NRAK-[A-Z0-9]{20,}`, "NRAK-"),
+	form(true, `cf(?:ut|at|k)_\w{32,}`, "cfut_", "cfat_", "cfk_"), // Cloudflare
+	form(true, `ph[xs]_\w{32,}`, "phx_", "phs_"),                  // PostHog; phc_ is public
+	form(true, `rt_[\w.-]{40,}`, "rt_"),                           // OpenAI refresh
+	form(true, `m0-[A-Za-z0-9]{30,}`, "m0-"),
+	form(true, `e2b_[0-9a-f]{32,}`, "e2b_"),
+	form(true, `r8_[A-Za-z0-9]{30,}`, "r8_"),
+	form(true, `pplx-[A-Za-z0-9]{32,}`, "pplx-"),
+	form(true, `hv[sbr]\.[\w-]{20,}`, "hvs.", "hvb.", "hvr."),
+	form(true, `AGE-SECRET-KEY-1[A-Z0-9]{40,}`, "AGE-SECRET-KEY-1"),
 	form(false, `pypi-[\w-]{40,}`, "pypi-"),
 	form(false, `dop_v1_[0-9a-f]{32,}`, "dop_v1_"),
 	form(false, `tskey-[a-z]+-[\w-]{12,}`, "tskey-"),
