@@ -15,7 +15,7 @@ import { chmodSync, existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 // Resolve the prebuilt binary bundled in this package's bin/ directory. The
 // release pipeline drops one binary per platform (recall-<os>-<arch>); we pick
@@ -156,25 +156,26 @@ export default function recallExtension(pi: ExtensionAPI) {
     type: "boolean",
   });
 
-  pi.on("session_start", async (_event, ctx) => {
+  pi.on("session_start", (_event, ctx) => {
     activeCwd = ctx.cwd;
-    const res = await runRecall(["version"]);
-    recallAvailable = res.ok;
-    if (!res.ok && !warnedMissing) {
-      warnedMissing = true;
-      ctx.ui.notify(
-        `pi-recall: ${res.stderr || "recall CLI not available"}`,
-        "warning",
-      );
-    }
-    // Keep the installed skill in step with this binary, then catch up on
-    // anything that changed since the last pi session. The incremental index is
-    // append-only, so this is cheap (~tens of ms).
-    if (recallAvailable) {
-      await installSkill();
-      scheduleRefresh(0);
-    }
+    // Not awaited: pi holds the session's first prompt until its handlers
+    // return, and none of this is needed by then.
+    void prepare(ctx).catch(() => {}); // the session closed meanwhile
   });
+
+  // Keep the installed skill in step with this binary, then catch up on
+  // anything that changed since the last pi session. The incremental index is
+  // append-only, so this is cheap (~tens of ms).
+  const prepare = async (ctx: ExtensionContext) => {
+    const res = await runRecall(["skill", "install"]);
+    recallAvailable = res.code !== 127; // 127: no binary
+    if (recallAvailable) {
+      scheduleRefresh(0);
+    } else if (!warnedMissing) {
+      warnedMissing = true;
+      ctx.ui.notify(`pi-recall: ${res.stderr}`, "warning");
+    }
+  };
 
   // After each agent response the current session's transcript has grown.
   // Debounce a background refresh so the index reflects it before the next
@@ -199,11 +200,6 @@ export default function recallExtension(pi: ExtensionAPI) {
   // second surface to keep in step with the CLI — two descriptions of the same
   // flags, drifting apart. `recall skill install` writes the copy embedded in
   // the binary, so the instructions always match the binary that ships them.
-  const installSkill = async () => {
-    const res = await runRecall(["skill", "install"]);
-    if (!res.ok) return;
-  };
-
   pi.registerCommand("recall-health", {
     description: "Show recall CLI health and detected sources (recall doctor)",
     handler: async (_args, ctx) => {
