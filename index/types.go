@@ -41,14 +41,6 @@ type Message struct {
 
 const ExcerptMax = 1500
 
-// Search ranks a pool of the best rows by bm25 and applies the recency tiebreak
-// to those, rather than to every match. poolFactor sets how much bigger the pool
-// is than the caller's limit; poolMin keeps it sane for small limits.
-const (
-	poolFactor = 8
-	poolMin    = 200
-)
-
 // tailWeight discounts matches in the tail column — everything past the opening
 // of a long message. Deep text should be findable when it is the only thing that
 // matches, without outranking a message whose opening is about the query.

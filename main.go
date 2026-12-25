@@ -830,6 +830,7 @@ func runFind(args []string) error {
 		}
 	}
 	s := newSearcher(ix)
+	opts.Unranked = func(ranked int) { s.notes = append(s.notes, "// "+index.UnrankedNote(ranked)) }
 	hits, err := s.Search(query, opts)
 	if err != nil {
 		return err
