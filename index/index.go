@@ -1457,10 +1457,19 @@ func (ix *Index) SearchContext(ctx context.Context, query string, opts SearchOpt
 	// AND first: cheap and precise. Only when nothing matches all terms does
 	// the any-of-these OR pass run (keyword dumps, partial recall), and then
 	// only over the words that carry meaning (see orTerms).
-	hits, err := ix.searchMatch(ctx, strings.Join(terms, " "), opts)
+	if opts.Within <= 0 {
+		opts.Within = 10 * time.Second
+	}
+	now := time.Now()
+	till := limits{rank: now.Add(opts.Within * 7 / 8), fill: now.Add(opts.Within)}
+	hits, err := ix.searchMatch(ctx, strings.Join(terms, " "), opts, till)
 	if err == nil && len(hits) == 0 && len(terms) > 1 {
 		if any := orTerms(terms); len(any) > 0 {
-			hits, err = ix.searchMatch(ctx, strings.Join(any, " OR "), opts)
+			// A sentence's words are in a million messages between them.
+			if soon := time.Now().Add(opts.Within / 4); soon.Before(till.rank) {
+				till.rank = soon
+			}
+			hits, err = ix.searchMatch(ctx, strings.Join(any, " OR "), opts, till)
 		}
 	}
 	for i := range hits {
@@ -1469,13 +1478,13 @@ func (ix *Index) SearchContext(ctx context.Context, query string, opts SearchOpt
 	return hits, err
 }
 
-// A search ranks every match, for as long as rankFor: a word in 280,000
-// messages takes 10 s from a cold disk. After that it ranks the maxCandidates
-// indexed last, or as many as it got to, and SearchOpts.Unranked is told.
-var ( // a test lowers them
-	rankFor       = 3 * time.Second
-	maxCandidates = 10_000
-)
+// limits are when a search stops ranking matches and when it stops filling the
+// page, so that one from a cold disk, where a word in 280,000 messages takes
+// 10 s, answers with the matches indexed last and says so (SearchOpts.Unranked).
+type limits struct{ rank, fill time.Time }
+
+// minRanked are ranked together though the time to rank is over.
+var minRanked = 1_000 // a test lowers it
 
 // orStopwords never decide what a message is about, and they match most of
 // the index: ORing them in ranks nearly every row.
@@ -1523,7 +1532,7 @@ const rowSessionSQL = `COALESCE((SELECT CASE WHEN r.hi >= f.rowid THEN r.session
 // order it by more than bm25, is a random disk read a row: one search inside a
 // session took 40 s on a cold cache. So a match's session comes from
 // msg_ranges, and a row is read once its place on the page is known.
-func (ix *Index) searchMatch(ctx context.Context, ftsQuery string, opts SearchOpts) ([]Hit, error) {
+func (ix *Index) searchMatch(ctx context.Context, ftsQuery string, opts SearchOpts, till limits) ([]Hit, error) {
 	limit := opts.Limit
 	if limit <= 0 {
 		limit = 30
@@ -1542,7 +1551,7 @@ func (ix *Index) searchMatch(ctx context.Context, ftsQuery string, opts SearchOp
 	if clause, tagArgs := tagFilterClause("s.id", opts.Tags); clause != "" {
 		of, ofArgs = append(of, clause), append(ofArgs, tagArgs...)
 	}
-	// Leave out the caller before maxCandidates: dropping its rows after it
+	// Leave out the caller before ranking stops: dropping its rows after it
 	// underfilled the page, and emptied it when the caller held them all.
 	if opts.ExcludeSession != "" {
 		of, ofArgs = append(of, "s.id != ?"), append(ofArgs, opts.ExcludeSession)
@@ -1560,9 +1569,16 @@ func (ix *Index) searchMatch(ctx context.Context, ftsQuery string, opts SearchOp
 			return nil, err
 		}
 	}
-	outside, err := ix.outside(ctx, tx, ftsQuery, opts, of, ofArgs)
-	if err != nil {
-		return nil, err
+	// The days of a time window are in the match. Its first and last hold rows
+	// outside it, and only a row knows its time: one is read when its session
+	// is not in the window whole.
+	inside, insideArgs := slices.Clone(of), slices.Clone(ofArgs)
+	at := strings.Replace(msgTimeSQL, "f.at", "(SELECT at FROM messages_fts WHERE rowid = j.value)", 1)
+	if opts.After > 0 {
+		inside, insideArgs = append(inside, "(s.started_at >= ? OR "+at+" >= ?)"), append(insideArgs, opts.After, opts.After)
+	}
+	if opts.Before > 0 {
+		inside, insideArgs = append(inside, "(s.ended_at BETWEEN 1 AND ? OR "+at+" < ?)"), append(insideArgs, opts.Before-1, opts.Before)
 	}
 
 	// One hit per session is right when ranking sessions against each other.
@@ -1614,26 +1630,27 @@ func (ix *Index) searchMatch(ctx context.Context, ftsQuery string, opts SearchOp
 		}
 		return nil
 	}
-	for older := int64(math.MaxInt64); len(page) < limit; {
-		ranked, oldest, err := candidates(ctx, tx, withDays(ftsQuery, opts), older, outside)
+	late := func() bool { return len(page) > 0 && time.Now().After(till.fill) }
+	some, n := false, 0 // whether some match was not ranked beside the rest, and how many were
+	for older := int64(math.MaxInt64); len(page) < limit && !late(); {
+		ranked, oldest, err := candidates(ctx, tx, withDays(ftsQuery, opts), older, till)
 		if err != nil {
 			return nil, err
 		}
-		n := len(ranked)
+		n += len(ranked)
 		// Naming the session of each match takes longer than ranking them all,
 		// so the best are named first, and twice as many each time.
 		var held []Hit
-		for named := 500; len(page) < limit && len(ranked)+len(held) > 0; named *= 2 {
-			best := ranked[:min(named, len(ranked))]
-			ranked = ranked[len(best):]
-			hits, err := ix.named(ctx, tx, best, of, ofArgs)
+		for named := 500; len(page) < limit && len(ranked)+len(held) > 0 && !late(); named *= 2 {
+			hits, done, err := ix.named(ctx, tx, ranked[:min(named, len(ranked))], inside, insideArgs, till.fill)
 			if err != nil {
 				return nil, err
 			}
+			ranked = ranked[done:]
 			held = append(held, hits...)
 			slices.SortStableFunc(held, func(a, b Hit) int { return cmp.Compare(a.place(), b.place()) }) // equals: the newest row first
 			sure := len(held)
-			if len(ranked) > 0 { // one not named yet may come before the rest
+			if len(ranked) > 0 && time.Now().Before(till.fill) { // one not named yet may come before the rest
 				next := Hit{Rank: ranked[0].rank, StartedAt: time.Now().UnixMilli()}.place()
 				sure, _ = slices.BinarySearchFunc(held, next, func(h Hit, next float64) int { return cmp.Compare(h.place(), next) })
 			}
@@ -1645,9 +1662,10 @@ func (ix *Index) searchMatch(ctx context.Context, ftsQuery string, opts SearchOp
 		if older = oldest; older == 0 {
 			break
 		}
-		if len(page) == limit && opts.Unranked != nil {
-			opts.Unranked(n)
-		}
+		some = true
+	}
+	if opts.Unranked != nil && (some || late()) {
+		opts.Unranked(n)
 	}
 	for _, h := range titles {
 		show(h)
@@ -1658,50 +1676,15 @@ func (ix *Index) searchMatch(ctx context.Context, ftsQuery string, opts SearchOp
 // place orders hits, best first: by rank, and of near equals the newest session.
 func (h Hit) place() float64 { return h.Rank - float64(h.StartedAt)/1.0e13 }
 
-// outside are the matches on the first and last day of a time window that were
-// said before or after it. The other days are in it whole or left out by withDays.
-func (ix *Index) outside(ctx context.Context, tx *sql.Tx, ftsQuery string, opts SearchOpts, of []string, args []any) (map[int64]bool, error) {
-	var days, at []string
-	var bounds []any
-	if opts.After > 0 {
-		days, at, bounds = append(days, `"`+dayToken(opts.After)+`"`), append(at, "f.at < ?"), append(bounds, opts.After)
-	}
-	if opts.Before > 0 && opts.Before < year10000 {
-		days, at, bounds = append(days, `"`+dayToken(opts.Before)+`"`), append(at, "f.at >= ?"), append(bounds, opts.Before)
-	}
-	if len(days) == 0 {
-		return nil, nil
-	}
-	rows, err := tx.QueryContext(ctx, `
-SELECT f.rowid
-  FROM messages_fts f CROSS JOIN sessions s ON s.id = `+ix.rowSession+`
- WHERE `+strings.Join(append([]string{"messages_fts MATCH ?"}, of...), " AND ")+` AND (`+strings.Join(at, " OR ")+`)`,
-		slices.Concat([]any{"(" + ftsQuery + ") AND day : (" + strings.Join(days, " OR ") + ")"}, args, bounds)...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := map[int64]bool{}
-	for rows.Next() {
-		var row int64
-		if err := rows.Scan(&row); err != nil {
-			return nil, err
-		}
-		out[row] = true
-	}
-	return out, rows.Err()
-}
-
 type candidate struct {
 	row  int64 // in messages_fts
 	rank float64
 }
 
 // candidates are the matches before row older, best first: their row and
-// rank. No row is read. When rankFor ends first they are the newest of them
+// rank. No row is read. When the time is over first they are the newest of them
 // and oldest is the oldest; it is 0 when they are all.
-func candidates(ctx context.Context, tx *sql.Tx, match string, older int64, outside map[int64]bool) (out []candidate, oldest int64, err error) {
-	began := time.Now()
+func candidates(ctx context.Context, tx *sql.Tx, match string, older int64, till limits) (out []candidate, oldest int64, err error) {
 	rows, err := tx.QueryContext(ctx, `
 SELECT rowid, bm25(messages_fts, 0.0, 0.0, 0.0, 0.0, 1.0, `+tailWeightSQL+`, 0.0)
   FROM messages_fts WHERE messages_fts MATCH ? AND rowid < ? ORDER BY rowid DESC`, match, older)
@@ -1714,10 +1697,8 @@ SELECT rowid, bm25(messages_fts, 0.0, 0.0, 0.0, 0.0, 1.0, `+tailWeightSQL+`, 0.0
 		if err := rows.Scan(&c.row, &c.rank); err != nil {
 			return nil, 0, err
 		}
-		if !outside[c.row] {
-			out = append(out, c)
-		}
-		if len(out) >= maxCandidates && time.Since(began) > rankFor {
+		out = append(out, c)
+		if now := time.Now(); now.After(till.rank) && (len(out) >= minRanked || now.After(till.fill)) {
 			oldest = c.row
 			break
 		}
@@ -1730,35 +1711,38 @@ SELECT rowid, bm25(messages_fts, 0.0, 0.0, 0.0, 0.0, 1.0, `+tailWeightSQL+`, 0.0
 // when no range covers it.
 var byID = strings.NewReplacer("f.rowid", "j.value", "f.session_pk", "(SELECT f.session_pk FROM messages_fts f WHERE f.rowid = j.value)")
 
-// named are the matches whose session passes of, with that session, in order.
-func (ix *Index) named(ctx context.Context, tx *sql.Tx, matches []candidate, of []string, args []any) ([]Hit, error) {
+// named are the matches that pass of, with their session, in order. done is
+// how many it looked at: fewer than all when till comes first.
+func (ix *Index) named(ctx context.Context, tx *sql.Tx, matches []candidate, of []string, args []any, till time.Time) (hits []Hit, done int, err error) {
 	ids := make([]int64, len(matches))
 	for i, m := range matches {
 		ids[i] = m.row
 	}
 	raw, err := json.Marshal(ids)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	rows, err := tx.QueryContext(ctx, `
 SELECT j.key, s.id, COALESCE(s.started_at,0)
   FROM json_each(?) j CROSS JOIN sessions s ON s.id = `+byID.Replace(ix.rowSession)+`
  WHERE `+strings.Join(append([]string{"1"}, of...), " AND ")+` ORDER BY j.key`, slices.Concat([]any{string(raw)}, args)...)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
-	var out []Hit
 	for rows.Next() {
 		var i int
 		var h Hit
 		if err := rows.Scan(&i, &h.SessionID, &h.StartedAt); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		h.row, h.Rank = matches[i].row, matches[i].rank
-		out = append(out, h)
+		hits = append(hits, h)
+		if time.Now().After(till) {
+			return hits, i + 1, nil
+		}
 	}
-	return out, rows.Err()
+	return hits, len(matches), rows.Err()
 }
 
 // readHits reads the rows of batch, by row id. One outside the time window,
@@ -1801,6 +1785,15 @@ SELECT f.rowid, s.id, s.source, s.source_id, COALESCE(s.project,''), COALESCE(s.
 	return rows.Err()
 }
 
+// Warm reads the lengths of all messages, which ranking needs of every match.
+// They are 67 MB in as many small reads as the index grew by: from a cold disk
+// 9 of the 11 s of a search for a common word. A server that calls this every
+// few minutes keeps them in the page cache.
+func (ix *Index) Warm(ctx context.Context) error {
+	var n sql.NullInt64
+	return ix.db.QueryRowContext(ctx, "SELECT SUM(LENGTH(sz)) FROM messages_fts_docsize").Scan(&n)
+}
+
 // titleHits are the sessions whose title or project matches, best first. One
 // counts when it was active inside the time window.
 func titleHits(ctx context.Context, tx *sql.Tx, ftsQuery string, opts SearchOpts, of []string, args []any, limit int) (hits []Hit, err error) {
@@ -1818,7 +1811,7 @@ SELECT s.id, s.source, s.source_id, COALESCE(s.project,''), COALESCE(s.title,'')
        sessions_fts.title
   FROM sessions_fts JOIN sessions s ON s.id = sessions_fts.session_pk
  WHERE `+strings.Join(of, " AND ")+`
- ORDER BY rank - COALESCE(s.started_at,0) / 1.0e13 LIMIT ?`, append(args, limit)...)
+ ORDER BY bm25(sessions_fts) * 1.4 - COALESCE(s.started_at,0) / 1.0e13 LIMIT ?`, append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}
@@ -1975,7 +1968,7 @@ func sourceClause(col string) string {
 
 // UnrankedNote says to a reader what SearchOpts.Unranked reports.
 func UnrankedNote(ranked int) string {
-	return fmt.Sprintf("only the %d matches indexed last were ranked, for time: an older one may be better. Add a rarer word, or a time window (--before)", ranked)
+	return fmt.Sprintf("the search stopped for time after the %d matches indexed last: an older one may be better. Add a rarer word, or a time window (--before)", ranked)
 }
 
 type SearchOpts struct {
@@ -1990,8 +1983,11 @@ type SearchOpts struct {
 	// calling Pi session. Applied while scanning rows, so a pooled search
 	// still digs deeper to fill the page.
 	ExcludeSession string
-	// Unranked is called when a search ran out of time to rank every match:
-	// it ranked only the newest ones, and older ones may be better.
+	// Within is how long the search may take before it returns what it has.
+	// Zero is 10 s.
+	Within time.Duration
+	// Unranked is called when that time was over before every match was
+	// ranked, with how many were: a better one may be missing.
 	Unranked func(ranked int)
 }
 

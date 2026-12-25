@@ -140,11 +140,11 @@ func TestAnEmptyWindowReadsNoRow(t *testing.T) {
 	}
 }
 
-// Matches past the first maxCandidates are ranked when those don't fill the
+// Matches past the first minRanked are ranked when those don't fill the
 // page: all of them later the same day than the window ends, or in one session.
 func TestASearchGoesPastTheNewestMatches(t *testing.T) {
-	defer func(n int, d time.Duration) { maxCandidates, rankFor = n, d }(maxCandidates, rankFor)
-	maxCandidates, rankFor = 10, 0
+	defer func(n int) { minRanked = n }(minRanked)
+	minRanked = 10
 	const noon = 200*86_400_000 + 12*3_600_000
 	ix := newTestIndex(t)
 	for i, at := range []int64{noon - 1, noon - 2, noon + 1} {
@@ -161,7 +161,7 @@ func TestASearchGoesPastTheNewestMatches(t *testing.T) {
 		}
 	}
 	for want, o := range map[int]SearchOpts{2: {Before: noon}, 3: {}, 95: {SessionID: "pi:s2", Limit: 100}} {
-		if hits, err := ix.Search("common", o); err != nil || len(hits) != want {
+		if hits, err := ix.searchMatch(t.Context(), "common", o, limits{fill: time.Now().Add(time.Minute)}); err != nil || len(hits) != want {
 			t.Errorf("%+v: %d hits, %v; want %d", o, len(hits), err, want)
 		}
 	}
@@ -170,9 +170,12 @@ func TestASearchGoesPastTheNewestMatches(t *testing.T) {
 // The best match is first however old it is, and a search that had no time to
 // rank it says so.
 func TestAnOldBestMatchIsFirst(t *testing.T) {
-	defer func(n int, d time.Duration) { maxCandidates, rankFor = n, d }(maxCandidates, rankFor)
-	maxCandidates = 10
+	defer func(n int) { minRanked = n }(minRanked)
+	minRanked = 10
 	ix := newTestIndex(t)
+	if err := ix.Warm(t.Context()); err != nil { // of an empty one too
+		t.Fatal(err)
+	}
 	for i := range 40 {
 		id, text := fmt.Sprintf("s%02d", i), "never "+strings.Repeat("other words ", 20)
 		if i == 0 {
@@ -188,14 +191,20 @@ func TestAnOldBestMatchIsFirst(t *testing.T) {
 	if hits, err := ix.Search("never", o); err != nil || len(hits) != 5 || hits[0].SessionID != "pi:s00" || ranked != 0 {
 		t.Fatalf("%+v, %v, %d ranked; want s00 first of all", hits, err, ranked)
 	}
-	rankFor = 0
-	if hits, err := ix.Search("never", o); err != nil || len(hits) != 5 || ranked != 10 {
-		t.Fatalf("%d hits, %v, %d ranked; want 5 of the newest 10", len(hits), err, ranked)
+	o.Within = time.Nanosecond
+	if hits, err := ix.Search("never", o); err != nil || len(hits) == 0 || hits[0].SessionID == "pi:s00" || ranked == 0 || ranked > 10 {
+		t.Fatalf("%+v, %v, %d ranked; want some of the newest 10", hits, err, ranked)
+	}
+	// Also when a later round, of older ones, is the last: s00 alone is in it.
+	minRanked, o.SessionID, ranked = 39, "pi:s00", 0
+	if hits, err := ix.Search("never", o); err != nil || len(hits) != 1 || ranked == 0 {
+		t.Fatalf("%+v, %v, %d ranked; want s00, and to be told", hits, err, ranked)
 	}
 }
 
 // Only the first and last day of a window hold rows outside it. They are left
-// out by one read, not one for each time a session's next row is outside.
+// out as their session is named, not by one read each time a session's next row
+// is outside.
 func TestABusyDayIsReadOnce(t *testing.T) {
 	const noon = 200*86_400_000 + 12*3_600_000
 	ix := newTestIndex(t)

@@ -77,6 +77,9 @@ func (s *searcher) Search(query string, opts SearchOpts) ([]Hit, error) {
 		}
 		return local, nil
 	}
+	if res.Unranked > 0 && opts.Unranked != nil {
+		opts.Unranked(res.Unranked)
+	}
 	if b := res.Building; b != nil {
 		s.note("// Sova's session index is being built (%d of %d sessions read): older pi sessions may be missing", b.Read, b.Sessions)
 	}
