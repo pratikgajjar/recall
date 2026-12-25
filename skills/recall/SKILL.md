@@ -10,7 +10,6 @@ Read-only full-text search over your past pi and Codex sessions (Claude Code and
 ```bash
 recall find "import cycle proto" --limit 5   # ranked hits with session_id and msg; --json to parse
 recall show pi:019f5c10-…                # a hit's transcript
-recall memory "deploy policy"                 # memory files
 ```
 
 In a Pi shell, `find` leaves out the calling session; `--in .` searches it. A first word that is not a command is an error: write `recall find <query>`.
