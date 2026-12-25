@@ -207,11 +207,19 @@ func TestABusyDayIsReadOnce(t *testing.T) {
 	if err := ix.IngestBatch(t.Context(), "pi", []Session{{Source: "pi", SourceID: "s", Title: "x", StartedAt: noon - 1, EndedAt: noon + 1, MsgCount: len(ms)}}, ms); err != nil {
 		t.Fatal(err)
 	}
-	began := time.Now()
-	if hits, err := ix.Search("common", SearchOpts{After: noon}); err != nil || len(hits) != 1 || hits[0].MsgIdx != 20_000 {
-		t.Fatalf("%+v, %v", hits, err)
+	// Against the same search without a window, as machines differ and -race is
+	// slow: about as long, where one read a row took a hundred times that.
+	timed := func(o SearchOpts) (took time.Duration) {
+		began := time.Now()
+		if hits, err := ix.Search("common", o); err != nil || len(hits) != 1 || o.After > 0 && hits[0].MsgIdx != 20_000 {
+			t.Fatalf("%+v, %v", hits, err)
+		}
+		return time.Since(began)
 	}
-	if took := time.Since(began); took > 3*time.Second { // about 0.1 s; one read a row took over 10
-		t.Fatalf("took %s", took)
+	timed(SearchOpts{})
+	if all, busy := timed(SearchOpts{}), timed(SearchOpts{After: noon}); busy > 10*all {
+		t.Fatalf("took %s, and %s with no window", busy, all)
+	} else {
+		t.Log(busy, all)
 	}
 }
