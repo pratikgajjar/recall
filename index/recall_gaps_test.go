@@ -64,7 +64,7 @@ func TestOrTermsAndTimePhrases(t *testing.T) {
 	if err := ix.IngestBatch(context.Background(), "pi", sess, msgs); err != nil {
 		t.Fatal(err)
 	}
-	hits, err := ix.searchMatch(t.Context(), strings.Join(terms, " "), SearchOpts{})
+	hits, err := ix.searchMatch(t.Context(), strings.Join(terms, " "), SearchOpts{}, limits{rank: time.Now().Add(time.Minute), fill: time.Now().Add(time.Minute)})
 	if err != nil || len(hits) != 1 {
 		t.Fatalf("AND pass should match a time as a phrase: %v %+v", err, hits)
 	}

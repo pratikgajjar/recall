@@ -484,7 +484,7 @@ func TestFilteredSearchIsNotPooled(t *testing.T) {
 	// Enough noise that the wanted session cannot be in any global top-N.
 	var sessions []Session
 	var msgs []Message
-	for i := 0; i < poolMin*2; i++ {
+	for i := 0; i < 400; i++ {
 		id := fmt.Sprintf("noise-%d", i)
 		sessions = append(sessions, Session{Source: "pi", SourceID: id,
 			Project: "/work/other", Title: "noise", MsgCount: 1})

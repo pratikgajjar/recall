@@ -127,6 +127,7 @@ func (s *sovaStore) post(ctx context.Context, path string, body any, out any) er
 // sovaHits is what GET /search answers.
 type sovaHits struct {
 	Hits     []Hit `json:"hits"`
+	Unranked int   `json:"unranked"` // see SearchOpts.Unranked
 	Building *struct {
 		Read     int64 `json:"read"`
 		Sessions int64 `json:"sessions"`

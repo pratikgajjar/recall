@@ -17,6 +17,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/pratikgajjar/recall/index"
@@ -29,7 +30,8 @@ type fakeSova struct {
 	sessions map[string][]string
 	ix       *Index
 	down     bool
-	excluded []string // every exclude /search was sent
+	within   time.Duration // of its searches
+	excluded []string      // every exclude /search was sent
 	srv      *httptest.Server
 }
 
@@ -51,12 +53,14 @@ func newFakeSova(t *testing.T) *fakeSova {
 		q := r.URL.Query()
 		f.excluded = append(f.excluded, q.Get("exclude"))
 		limit, _ := strconv.Atoi(q.Get("limit"))
-		hits, err := f.ix.Search(q.Get("q"), SearchOpts{SessionID: q.Get("session"), ExcludeSession: q.Get("exclude"), Limit: limit})
+		unranked := 0
+		hits, err := f.ix.Search(q.Get("q"), SearchOpts{SessionID: q.Get("session"), ExcludeSession: q.Get("exclude"), Limit: limit,
+			Within: f.within, Unranked: func(n int) { unranked = n }})
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"hits": hits})
+		_ = json.NewEncoder(w).Encode(map[string]any{"hits": hits, "unranked": unranked})
 	})
 	mux.HandleFunc("POST /kv/session", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
@@ -178,6 +182,25 @@ func TestFindWithSovaDownSaysSo(t *testing.T) {
 	s.notes = nil
 	if _, err := s.Search("walrus", SearchOpts{Source: "codex", Limit: 10}); err != nil || len(s.notes) != 0 {
 		t.Fatalf("codex-only search asked Sova: %v %v", s.notes, err)
+	}
+}
+
+// A search Sova stopped for time is told to the reader here.
+func TestFindSaysSovaStoppedForTime(t *testing.T) {
+	sova := newFakeSova(t)
+	for _, id := range []string{"a", "b"} {
+		sova.keep(t, id, `{"type":"message","id":"1","timestamp":"2026-12-20T10:00:00Z","message":{"role":"user","content":"walrus"}}`)
+	}
+	t.Setenv("RECALL_SOVA_URL", sova.srv.URL)
+	s := newSearcher(localIndex(t, "nothing"))
+	told := 0
+	opts := SearchOpts{Limit: 10, Unranked: func(n int) { told = n }}
+	if hits, err := s.Search("walrus", opts); err != nil || len(hits) != 2 || told != 0 {
+		t.Fatalf("%+v, %v, told %d", hits, err, told)
+	}
+	sova.within = time.Nanosecond
+	if hits, err := s.Search("walrus", opts); err != nil || len(hits) != 2 || told != 1 {
+		t.Fatalf("%+v, %v, told %d; want both by their titles, and to be told", hits, err, told)
 	}
 }
 
