@@ -167,6 +167,34 @@ func TestASearchGoesPastTheNewestMatches(t *testing.T) {
 	}
 }
 
+// A search that is out of time with nothing on its page ends in a few reads,
+// not in one for each match left.
+func TestASearchOutOfTimeWithNoHitEnds(t *testing.T) {
+	const noon = 200*86_400_000 + 12*3_600_000
+	ix := newTestIndex(t)
+	ms := make([]Message, 8_000)
+	for k := range ms {
+		ms[k] = Message{SourceID: "s", Idx: k, Role: "user", TS: noon - 1, Text: "a common word"}
+	}
+	if err := ix.IngestBatch(t.Context(), "pi", []Session{{Source: "pi", SourceID: "s", Title: "x", StartedAt: 1, MsgCount: len(ms)}}, ms); err != nil {
+		t.Fatal(err)
+	}
+	// Against the same search with time enough, as machines differ.
+	timed := func(within time.Duration) time.Duration {
+		began := time.Now()
+		if hits, err := ix.Search("common", SearchOpts{After: noon, Within: within}); err != nil || len(hits) != 0 {
+			t.Fatalf("%+v, %v", hits, err)
+		}
+		return time.Since(began)
+	}
+	timed(time.Minute)
+	if all, late := timed(time.Minute), timed(time.Nanosecond); late > 15*all {
+		t.Fatalf("took %s out of time, and %s with time", late, all)
+	} else {
+		t.Log(late, all)
+	}
+}
+
 // The best match is first however old it is, and a search that had no time to
 // rank it says so.
 func TestAnOldBestMatchIsFirst(t *testing.T) {

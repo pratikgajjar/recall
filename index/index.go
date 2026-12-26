@@ -16,7 +16,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -1632,9 +1631,29 @@ func (ix *Index) searchMatch(ctx context.Context, ftsQuery string, opts SearchOp
 	}
 	late := func() bool { return len(page) > 0 && time.Now().After(till.fill) }
 	some, n := false, 0 // whether some match was not ranked beside the rest, and how many were
-	for older := int64(math.MaxInt64); len(page) < limit && !late(); {
-		ranked, oldest, err := candidates(ctx, tx, withDays(ftsQuery, opts), older, till)
-		if err != nil {
+	// Every match, newest first, with its rank: no row is read for it. In some
+	// sessions only, those of the others are left out before they are ranked,
+	// which reads each one's length. That names a session for each, so with no
+	// more than the caller left out it is for named below.
+	from, only := "messages_fts f", []string{"messages_fts MATCH ?"}
+	args := []any{withDays(ftsQuery, opts)}
+	if opts.SessionID != "" || opts.Source != "" || opts.Project != "" || len(opts.Tags) > 0 {
+		from += " CROSS JOIN sessions s ON s.id = " + ix.rowSession
+		only, args = append(only, of...), append(args, ofArgs...)
+	}
+	matches, err := tx.QueryContext(ctx, `
+SELECT f.rowid, bm25(messages_fts, 0.0, 0.0, 0.0, 0.0, 1.0, `+tailWeightSQL+`, 0.0)
+  FROM `+from+` WHERE `+strings.Join(only, " AND ")+` ORDER BY f.rowid DESC`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer matches.Close()
+	// Past the time, a round is over at its first match, and each after it twice
+	// as long: with none on the page, naming one match a round never ends.
+	least := 1
+	for all := false; !all && len(page) < limit && !late(); least = max(2*least, minRanked) {
+		var ranked []candidate
+		if ranked, all, err = candidates(matches, till, least); err != nil {
 			return nil, err
 		}
 		n += len(ranked)
@@ -1659,10 +1678,7 @@ func (ix *Index) searchMatch(ctx context.Context, ftsQuery string, opts SearchOp
 			}
 			held = held[sure:]
 		}
-		if older = oldest; older == 0 {
-			break
-		}
-		some = true
+		some = some || !all
 	}
 	if opts.Unranked != nil && (some || late()) {
 		opts.Unranked(n)
@@ -1681,30 +1697,24 @@ type candidate struct {
 	rank float64
 }
 
-// candidates are the matches before row older, best first: their row and
-// rank. No row is read. When the time is over first they are the newest of them
-// and oldest is the oldest; it is 0 when they are all.
-func candidates(ctx context.Context, tx *sql.Tx, match string, older int64, till limits) (out []candidate, oldest int64, err error) {
-	rows, err := tx.QueryContext(ctx, `
-SELECT rowid, bm25(messages_fts, 0.0, 0.0, 0.0, 0.0, 1.0, `+tailWeightSQL+`, 0.0)
-  FROM messages_fts WHERE messages_fts MATCH ? AND rowid < ? ORDER BY rowid DESC`, match, older)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer rows.Close()
-	for rows.Next() {
+// candidates reads the next matches, best first: all that are left, or those it
+// got to when the time was over, at least least.
+func candidates(rows *sql.Rows, till limits, least int) (out []candidate, all bool, err error) {
+	for {
+		if all = !rows.Next(); all {
+			break
+		}
 		var c candidate
 		if err := rows.Scan(&c.row, &c.rank); err != nil {
-			return nil, 0, err
+			return nil, false, err
 		}
 		out = append(out, c)
-		if now := time.Now(); now.After(till.rank) && (len(out) >= minRanked || now.After(till.fill)) {
-			oldest = c.row
+		if now := time.Now(); now.After(till.rank) && len(out) >= least && (len(out) >= minRanked || now.After(till.fill)) {
 			break
 		}
 	}
 	slices.SortFunc(out, func(a, b candidate) int { return cmp.Or(cmp.Compare(a.rank, b.rank), cmp.Compare(b.row, a.row)) })
-	return out, oldest, rows.Err()
+	return out, all, rows.Err()
 }
 
 // byID turns rowSession's SQL into that of a row id, whose row is read only
@@ -1738,7 +1748,7 @@ SELECT j.key, s.id, COALESCE(s.started_at,0)
 		}
 		h.row, h.Rank = matches[i].row, matches[i].rank
 		hits = append(hits, h)
-		if time.Now().After(till) {
+		if len(hits) >= 100 && time.Now().After(till) {
 			return hits, i + 1, nil
 		}
 	}
@@ -1968,7 +1978,7 @@ func sourceClause(col string) string {
 
 // UnrankedNote says to a reader what SearchOpts.Unranked reports.
 func UnrankedNote(ranked int) string {
-	return fmt.Sprintf("the search stopped for time after the %d matches indexed last: an older one may be better. Add a rarer word, or a time window (--before)", ranked)
+	return fmt.Sprintf("the search stopped for time: it ranked %d matches, the last indexed first, and a better one may be missing. Add a rarer word, or a time window (--before)", ranked)
 }
 
 type SearchOpts struct {
