@@ -5,10 +5,7 @@ A [pi](https://github.com/badlogic/pi-mono) extension for
 and read your past AI sessions from pi, Claude Code, Codex and Cursor. You do
 not have to copy and paste transcripts.
 
-![A pi agent uses recall to find how a flaky test was fixed in an earlier session, then answers](./assets/demo.png)
-
-_A real pi session on a synthetic demo history. The agent runs `recall find`,
-reads the matching messages, and answers with the commit._
+![recall searches synthetic pi, Claude Code, and Codex sessions for a flaky checkout test, then prints the matching pi transcript with recall show](https://raw.githubusercontent.com/pratikgajjar/recall/main/assets/demo.gif)
 
 ## Install
 

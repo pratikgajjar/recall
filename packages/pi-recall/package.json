@@ -30,7 +30,8 @@
     "extensions": [
       "./src/index.ts"
     ],
-    "image": "https://raw.githubusercontent.com/pratikgajjar/recall/main/packages/pi-recall/assets/demo.png"
+    "image": "https://raw.githubusercontent.com/pratikgajjar/recall/main/assets/demo.gif",
+    "video": "https://raw.githubusercontent.com/pratikgajjar/recall/main/assets/demo.mp4"
   },
   "files": [
     "src",
